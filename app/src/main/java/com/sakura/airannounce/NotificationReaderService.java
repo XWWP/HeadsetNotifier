@@ -300,6 +300,15 @@ public class NotificationReaderService extends NotificationListenerService {
      */
     private enum SpeechPhase { IDLE, SPEAKING, PAUSED }
     private SpeechPhase speechPhase = SpeechPhase.IDLE;
+    /**
+     * 会话是否还持有音频焦点与提升后的音量。
+     *
+     * 必须和 speechPhase 解耦：一条念完到投下一条之间，引擎已经空闲（没有 activeToken），
+     * 但会话还在（焦点和音量不能放）。之前直接拿 speechPhase 当「会话进行中」，
+     * 结果 onDone 之后 phase 还是 SPEAKING、drain 第一行就 return，
+     * 队列永久卡死 —— 所有通知只入队不播（本版最严重的一次回归）。
+     */
+    private boolean sessionActive;
     /** 引擎正在念的那一条的 token；null 表示没有在念。对不上的回调一律丢弃。 */
     private String activeToken;
     /** 会话序号与条目序号：让被冻结期间排队、解冻后集中爆发的旧回调自然失效。 */
@@ -426,7 +435,7 @@ public class NotificationReaderService extends NotificationListenerService {
      */
     static boolean isSpeakingNow() {
         NotificationReaderService service = instance;
-        return service != null && service.speechPhase != SpeechPhase.IDLE;
+        return service != null && service.sessionActive;
     }
 
     /** 记录通知是怎么进来的：系统回调 / 轮询补拉。用来区分"没收到"和"收到没播"。 */
@@ -610,6 +619,7 @@ public class NotificationReaderService extends NotificationListenerService {
                 activeToken = null;
                 currentItem = null;
                 speechPhase = SpeechPhase.IDLE;
+                sessionActive = false;
                 if (textToSpeech != null) {
                     textToSpeech.stop();
                     // 拔了耳机就没人听：把引擎整个放掉，否则它会一直 bind 在本进程里
@@ -1109,9 +1119,11 @@ public class NotificationReaderService extends NotificationListenerService {
             recordSkip(packageName, "内容已播报过");
             return;
         }
+        // 这里不要再调 drainAnnouncementQueue()：enqueueAnnouncement 是 post 到
+        // mainHandler 上执行的，此刻队列还是空的，先 drain 只会空跑一轮收尾，
+        // 随后入队却再没人触发投递 —— 表现就是「通知全入队、一条都不念」。
         enqueueAnnouncement(statusBarNotification.getKey(), announcement,
                 statusBarNotification.getPostTime());
-        drainAnnouncementQueue();
     }
 
     /**
@@ -1151,6 +1163,9 @@ public class NotificationReaderService extends NotificationListenerService {
         pendingAnnouncements.addLast(new PendingAnnouncement(key, text, now, now, postTime));
         Log.i(TAG, "queued: " + text);
         recordEvent("入队播报：" + (text.length() > 40 ? text.substring(0, 40) + "…" : text));
+        // 入队与投递必须在同一个线程里紧挨着做：入队在这里完成，
+        // 投递也从这里发起，队列才不会被「先投递、后入队」的时序饿死。
+        drainAnnouncementQueue();
     }
 
     /**
@@ -1371,6 +1386,7 @@ public class NotificationReaderService extends NotificationListenerService {
         activeToken = null;
         currentItem = null;
         speechPhase = SpeechPhase.IDLE;
+        sessionActive = false;
         cancelGuards();
         cancelPendingVolumeRestore();
         abandonAudioFocus();
@@ -1558,10 +1574,17 @@ public class NotificationReaderService extends NotificationListenerService {
      * 焦点一丢 stop() 就被清空，注释承诺的「队列留着稍后重试」并不成立。
      */
     private void drainAnnouncementQueue() {
-        if (speechPhase != SpeechPhase.IDLE) {
-            // SPEAKING：当前这条还没念完，等回调；PAUSED：焦点被占着，
-            // 这时候投递等于在人家说话时插嘴，而且会把暂停态又推回 SPEAKING。
+        if (speechPhase == SpeechPhase.SPEAKING && activeToken != null) {
+            // 引擎里确实有一条在念，等它的回调
             return;
+        }
+        if (speechPhase == SpeechPhase.PAUSED) {
+            // 焦点被占着：这时候投递等于在人家说话时插嘴
+            return;
+        }
+        if (speechPhase == SpeechPhase.SPEAKING) {
+            // 上一条刚念完（token 已清空）：引擎空闲但会话还在，允许继续投递
+            speechPhase = SpeechPhase.IDLE;
         }
         if (pendingAnnouncements.isEmpty()) {
             endSpeechSession();
@@ -1681,7 +1704,7 @@ public class NotificationReaderService extends NotificationListenerService {
             requeueForRetry(item, 3000L);
             return false;
         }
-        boolean newSession = speechPhase != SpeechPhase.SPEAKING;
+        boolean newSession = !sessionActive;
         if (newSession) {
             if (!requestAudioFocus()) {
                 Log.w(TAG, "speak: could not obtain audio focus.");
@@ -1690,6 +1713,7 @@ public class NotificationReaderService extends NotificationListenerService {
                 return false;
             }
             sessionSeq++;
+            sessionActive = true;
             speechPhase = SpeechPhase.SPEAKING;
             // 新会话才提音量、才放提示音；会话中间动音量会让两条之间「掉一下声音」
             boostVolumeForSpeech();
@@ -1772,6 +1796,9 @@ public class NotificationReaderService extends NotificationListenerService {
         recordEvent("朗读超时：引擎没有开口");
         activeToken = null;
         currentItem = null;
+        // 引擎没开口：会话可以继续（焦点与音量保留），但引擎状态必须回到空闲，
+        // 否则下面的 drain 会被自己的 phase 挡住，队列就死在这里。
+        speechPhase = SpeechPhase.IDLE;
         speakFailStreak++;
         if (speakFailStreak >= MAX_SPEAK_FAIL_STREAK) {
             rebuildTextToSpeech("引擎一直没有开口");
@@ -1798,6 +1825,7 @@ public class NotificationReaderService extends NotificationListenerService {
         // stop() 之后引擎补发的 onStop 会因为 token 已置空被丢弃
         activeToken = null;
         currentItem = null;
+        speechPhase = SpeechPhase.IDLE;
         drainAnnouncementQueue();
     }
 
@@ -1861,6 +1889,7 @@ public class NotificationReaderService extends NotificationListenerService {
         activeToken = null;
         currentItem = null;
         speechPhase = SpeechPhase.IDLE;
+        sessionActive = false;
         abandonAudioFocus();
         if (delayRestore) {
             scheduleVolumeRestore();
@@ -1882,6 +1911,7 @@ public class NotificationReaderService extends NotificationListenerService {
         cancelGuards();
         activeToken = null;
         currentItem = null;
+        sessionActive = false;
         speechPhase = SpeechPhase.PAUSED;
         abandonAudioFocus();
     }
