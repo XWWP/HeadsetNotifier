@@ -242,6 +242,10 @@ public class NotificationReaderService extends NotificationListenerService {
         pollHandler.removeCallbacks(pollRunnable);
         pollingActive = false;
         resetPollingState();
+        getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(PREF_POLL_WATERMARK_VOID, true)
+                .apply();
         // 退避状态一起复位：耳机断开期间没有任何判据在跑，
         // 留着旧计数会让重新连上后的头几轮还挂在慢档上。
         emptyPollStreak = 0;
@@ -277,8 +281,16 @@ public class NotificationReaderService extends NotificationListenerService {
         service.mainHandler.post(service::syncPollingWithBluetooth);
     }
 
+    /** 保护待播队列、currentItem 及队列层去重记录的细粒度锁（严禁在锁内调 TTS/AudioManager）。 */
+    private final Object queueLock = new Object();
     private final ArrayDeque<PendingAnnouncement> pendingAnnouncements = new ArrayDeque<>();
     private final Map<String, SpokenNotification> recentNotifications = new HashMap<>();
+    /** 队列层去重记录：key 为 announcementFingerprint，value 为 elapsedRealtime 毫秒。 */
+    private static final long ACCEPTED_DEDUP_TTL_MS = 15_000L;
+    private static final long COMPLETED_DEDUP_TTL_MS = 15_000L;
+    private static final int MAX_DEDUP_CACHE_SIZE = 128;
+    private final Map<String, Long> recentAcceptedFingerprints = new HashMap<>();
+    private final Map<String, Long> recentCompletedFingerprints = new HashMap<>();
 
     private final Map<String, String> lastFingerprints = new HashMap<>();
     private final Map<String, String> appLabelCache = new HashMap<>();
@@ -462,6 +474,13 @@ public class NotificationReaderService extends NotificationListenerService {
     private static final String PREF_HEARTBEAT_WALL = "heartbeat_wall_ms";
     private static final String PREF_HEARTBEAT_ELAPSED = "heartbeat_elapsed_ms";
     private static final String PREF_INTERRUPTION_LOG = "interruption_log";
+    private static final String PREF_POLL_WATERMARK_MS = "poll_watermark_ms";
+    private static final String PREF_POLL_WATERMARK_VOID = "poll_watermark_void";
+    /** 启动间隙补获的最大回溯窗口（30 分钟）。 */
+    private static final long STARTUP_CATCHUP_MAX_MS = 30 * 60_000L;
+    /** 水位线写盘节流：5 秒一轮不能每轮落盘，至少间隔 10 秒。 */
+    private static final long WATERMARK_WRITE_INTERVAL_MS = 10_000L;
+    private long lastWatermarkWriteMs;
     /** 超过这个间隔没有心跳，就认为进程在这段时间里不在了。 */
     private static final long HEARTBEAT_GAP_THRESHOLD_MS = 420_000L;
     /** 心跳写盘节流：每次都是一次 XML 重写 + fsync，60 秒太频繁了。 */
@@ -590,7 +609,19 @@ public class NotificationReaderService extends NotificationListenerService {
     /** 上次记录的档位，只在变化时写事件，避免把最近处理记录刷满。 */
     private int lastRecordedTier = -1;
     private long lastPollLogMs;
+    /** T4: 监听未绑定 W 级日志状态与限频（60 秒）。 */
+    private static final long UNBOUND_WARN_INTERVAL_MS = 60_000L;
+    private boolean lastPollListenerUnboundLogged;
+    private long lastUnboundWarnLogMs;
     private long lastCallbackMs;
+    /** 每次 onListenerConnected 递增，用于复核重绑是否真的触发了重新连接。 */
+    private static volatile long listenerConnectedSeq;
+    private static final int CALLBACK_SILENT_POLL_STREAK = 3;
+    private static final long CALLBACK_SILENT_MS = 5 * 60_000L;
+    private static final long CALLBACK_SILENT_COOLDOWN_MS = 10 * 60_000L;
+    private int pollCatchStreak;
+    private long callbackSilentCooldownUntilMs;
+    private long instanceCreatedElapsedMs;
     /** 暂停态连续拿不到焦点的次数。超过 {@link #MAX_RESUME_ATTEMPTS} 就放弃本次会话。 */
     private int resumeFailStreak;
     /**
@@ -662,17 +693,54 @@ public class NotificationReaderService extends NotificationListenerService {
      */
     private static volatile boolean rebindChainRunning;
 
+    /**
+     * 普通重绑入口：用于监听器未连接（listenerBound == false）时的自愈。
+     * 不再拿 instance != null 当判据：Service 实例活着但绑定已断时仍需发重绑请求。
+     */
     static void requestRebindIfNeeded(Context context) {
+        if (listenerBound || rebindChainRunning) {
+            return;
+        }
+        rebindChainRunning = true;
+        rebindAttempt(context.getApplicationContext(), 0, false,
+                listenerConnectedSeq, currentCallbackMs());
+    }
+
+    /**
+     * 回调静默专用重绑入口：Service 实例存在且 listenerBound == true，但回调通道疑似假死。
+     * 走独立复核逻辑，不被普通重绑的 listenerBound/instance 检查拦截，
+     * 同时与普通重绑共用 rebindChainRunning 去重，避免产生并行重试链。
+     */
+    static void requestSilentRebindIfNeeded(Context context) {
         if (rebindChainRunning) {
             return;
         }
         rebindChainRunning = true;
-        rebindAttempt(context.getApplicationContext(), 0);
+        rebindAttempt(context.getApplicationContext(), 0, true,
+                listenerConnectedSeq, currentCallbackMs());
     }
 
-    private static void rebindAttempt(Context context, int attempt) {
-        if (instance != null) {
-            // 已经绑上了（可能是上一次请求生效了），不用再折腾
+    private static long currentCallbackMs() {
+        NotificationReaderService service = instance;
+        return service == null ? 0L : service.lastCallbackMs;
+    }
+
+    private static boolean isRebindRecovered(boolean silentRebind,
+            long baselineConnectedSeq, long baselineCallbackMs) {
+        if (!silentRebind) {
+            return listenerBound;
+        }
+        // 静默重绑的成功硬证据：真的重新走了一次 onListenerConnected，
+        // 或期间收到了新的系统回调；绝不把「instance 存在」或「已调用 requestRebind」当成功。
+        if (listenerConnectedSeq > baselineConnectedSeq) {
+            return true;
+        }
+        return currentCallbackMs() > baselineCallbackMs;
+    }
+
+    private static void rebindAttempt(Context context, int attempt, boolean silentRebind,
+            long baselineConnectedSeq, long baselineCallbackMs) {
+        if (isRebindRecovered(silentRebind, baselineConnectedSeq, baselineCallbackMs)) {
             rebindChainRunning = false;
             return;
         }
@@ -680,12 +748,18 @@ public class NotificationReaderService extends NotificationListenerService {
             android.content.ComponentName component =
                     new android.content.ComponentName(context, NotificationReaderService.class);
             NotificationListenerService.requestRebind(component);
-            Log.i(TAG, "requestRebind issued (attempt " + (attempt + 1) + ").");
+            Log.i(TAG, "requestRebind issued (attempt " + (attempt + 1)
+                    + ", silent=" + silentRebind + ", bound=" + listenerBound + ").");
         } catch (RuntimeException exception) {
             Log.w(TAG, "requestRebind failed", exception);
         }
         if (attempt >= REBIND_RETRY_DELAYS_MS.length) {
-            recordEvent("监听重绑多次未生效，可能需要手动重新授权");
+            if (silentRebind) {
+                Log.w(TAG, "silent rebind unconfirmed: no reconnect or new callback observed.");
+                recordEvent("回调静默重绑未确认生效（系统可能忽略已连接态的 requestRebind）");
+            } else {
+                recordEvent("监听重绑多次未生效，可能需要手动重新授权");
+            }
             rebindChainRunning = false;
             return;
         }
@@ -693,11 +767,15 @@ public class NotificationReaderService extends NotificationListenerService {
         final int next = attempt + 1;
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
                 () -> {
-                    if (instance == null) {
-                        Log.w(TAG, "listener still unbound after " + REBIND_RETRY_DELAYS_MS[attempt]
-                                + "ms, retrying.");
-                        rebindAttempt(appContext, next);
+                    if (isRebindRecovered(silentRebind, baselineConnectedSeq, baselineCallbackMs)) {
+                        rebindChainRunning = false;
+                        return;
                     }
+                    Log.w(TAG, (silentRebind ? "silent rebind still unconfirmed after "
+                            : "listener still unbound after ")
+                            + REBIND_RETRY_DELAYS_MS[attempt] + "ms, retrying.");
+                    rebindAttempt(appContext, next, silentRebind,
+                            baselineConnectedSeq, baselineCallbackMs);
                 },
                 REBIND_RETRY_DELAYS_MS[attempt]);
     }
@@ -707,6 +785,7 @@ public class NotificationReaderService extends NotificationListenerService {
         super.onCreate();
         Log.i(TAG, "Service onCreate.");
         instance = this;
+        instanceCreatedElapsedMs = SystemClock.elapsedRealtime();
         detectInterruption();
         recordEvent("监听服务已启动");
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
@@ -733,9 +812,11 @@ public class NotificationReaderService extends NotificationListenerService {
                 .remove("listener_down_since_ms")
                 .apply();
         recordEvent("监听已连接");
-        // 绑定成功是「回调通道通」的硬证据：补获计数清零，回到最快档。
+        // 绑定成功是「回调通道通」的硬证据：补获计数与静默计数清零，回到最快档。
         listenerBound = true;
+        listenerConnectedSeq++;
         emptyPollStreak = 0;
+        pollCatchStreak = 0;
         lastRecordedTier = -1;
         // 上一次切换绑定的窗口标记到这里才算真正收尾：权限已在，标记只是没删干净。
         ListenerHeal.clearInflight(this);
@@ -932,6 +1013,24 @@ public class NotificationReaderService extends NotificationListenerService {
         }
         ensureTtsInitialized();
 
+        // T4: 监听未绑定时记录 W 级日志（状态变化或每 60 秒限频），不额外触发重绑。
+        long unboundCheckNowMs = SystemClock.elapsedRealtime();
+        if (!listenerBound) {
+            if (!lastPollListenerUnboundLogged
+                    || unboundCheckNowMs - lastUnboundWarnLogMs >= UNBOUND_WARN_INTERVAL_MS) {
+                lastPollListenerUnboundLogged = true;
+                lastUnboundWarnLogMs = unboundCheckNowMs;
+                Log.w(TAG, "pollActiveNotifications: listenerBound=false, pollingActive="
+                        + pollingActive + ", elapsedMs=" + unboundCheckNowMs
+                        + ", wallMs=" + System.currentTimeMillis());
+            }
+        } else {
+            lastPollListenerUnboundLogged = false;
+        }
+
+        // 保守快照边界：必须在 getActiveNotifications() 之前记录，
+        // 避免快照结束后、水位线落盘前到达的通知被水位线提前越过。
+        long snapshotBoundaryWallMs = System.currentTimeMillis();
         StatusBarNotification[] active;
         try {
             active = getActiveNotifications();
@@ -949,10 +1048,37 @@ public class NotificationReaderService extends NotificationListenerService {
                     + ", initialized=" + pollInitialized);
         }
         if (!pollInitialized) {
-            // 首次轮询只做基线记录，避免把通知栏里已有的历史通知全部念一遍。
+            // 首次轮询建基线：进程异常死亡并在 30 分钟内重启时，补获晚于或等于上次水位线的新通知；
+            // 用户主动断开耳机或关掉开关（void=true）则全量登记为已读，不补念旧通知。
+            // 局限：微信/QQ 复用同一通知时 postTime 可能不前进，进程死亡期间的此类更新仍会漏，
+            // 此处不修改 isNewNotification() 的判据。
+            SharedPreferences prefs = getSharedPreferences(
+                    MainActivity.PREFERENCES_NAME, MODE_PRIVATE);
+            long watermark = prefs.getLong(PREF_POLL_WATERMARK_MS, 0L);
+            boolean skipCatchUp =
+                    prefs.getBoolean(PREF_POLL_WATERMARK_VOID, false)
+                    || watermark <= 0L
+                    || snapshotBoundaryWallMs < watermark
+                    || snapshotBoundaryWallMs - watermark > STARTUP_CATCHUP_MAX_MS;
+            int catchUpCount = 0;
             for (StatusBarNotification statusBarNotification : active) {
                 lastFingerprints.put(statusBarNotification.getKey(),
-                buildFingerprint(statusBarNotification));
+                        buildFingerprint(statusBarNotification));
+                // 边界保守策略：使用 >= watermark，允许边界同毫秒少量重复补获，
+                // 绝不提前越过未扫描到的通知。
+                boolean fresh = !skipCatchUp && statusBarNotification.getPostTime() >= watermark;
+                if (fresh) {
+                    try {
+                        if (handleNotificationPosted(statusBarNotification)) {
+                            recordArrival(statusBarNotification.getPackageName(), "启动间隙补获");
+                            catchUpCount++;
+                        }
+                    } catch (RuntimeException exception) {
+                        Log.e(TAG, "Startup catch-up failed for "
+                                + statusBarNotification.getPackageName(), exception);
+                    }
+                    continue;
+                }
                 try {
                     String announcement = createAnnouncement(statusBarNotification);
                     if (announcement != null) {
@@ -967,8 +1093,19 @@ public class NotificationReaderService extends NotificationListenerService {
                 }
             }
             pollInitialized = true;
-            Log.i(TAG, "Polling baseline: " + active.length + " notifications.");
-            recordEvent("轮询基线建立：" + active.length + " 条已有通知不播报");
+            // 本轮快照处理完成后，才推进水位线到本轮快照开始前的保守边界
+            prefs.edit()
+                    .putBoolean(PREF_POLL_WATERMARK_VOID, false)
+                    .putLong(PREF_POLL_WATERMARK_MS, snapshotBoundaryWallMs)
+                    .apply();
+            lastWatermarkWriteMs = nowMs;
+            Log.i(TAG, "Polling baseline: " + active.length + " notifications, catchUp="
+                    + catchUpCount + ".");
+            recordEvent("轮询基线建立：" + active.length + " 条已有通知"
+                    + (catchUpCount > 0 ? "（补获 " + catchUpCount + " 条）" : "不播报"));
+            if (catchUpCount > 0) {
+                recordEvent("启动间隙补获：" + catchUpCount + " 条");
+            }
             return;
         }
         // 只处理"新出现"或"内容有更新"的通知。
@@ -1008,6 +1145,30 @@ public class NotificationReaderService extends NotificationListenerService {
             emptyPollStreak = Math.min(emptyPollStreak + 1, 10_000);
         }
         lastFingerprints.keySet().retainAll(aliveKeys);
+        if (caughtByPoll) {
+            pollCatchStreak++;
+        } else {
+            pollCatchStreak = 0;
+        }
+        if (pollCatchStreak >= CALLBACK_SILENT_POLL_STREAK
+                && isListenerBound()
+                && nowMs >= callbackSilentCooldownUntilMs) {
+            long silentSince = lastCallbackMs > 0L ? lastCallbackMs : instanceCreatedElapsedMs;
+            if (nowMs - silentSince > CALLBACK_SILENT_MS) {
+                int streak = pollCatchStreak;
+                pollCatchStreak = 0;
+                callbackSilentCooldownUntilMs = nowMs + CALLBACK_SILENT_COOLDOWN_MS;
+                recordEvent("回调静默：轮询连续补获 " + streak + " 轮，已触发重绑");
+                requestSilentRebindIfNeeded(this);
+            }
+        }
+        if (nowMs - lastWatermarkWriteMs >= WATERMARK_WRITE_INTERVAL_MS) {
+            lastWatermarkWriteMs = nowMs;
+            getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putLong(PREF_POLL_WATERMARK_MS, snapshotBoundaryWallMs)
+                    .apply();
+        }
     }
 
     /**
@@ -1076,7 +1237,7 @@ public class NotificationReaderService extends NotificationListenerService {
         Log.d(TAG, "skip " + reason + ": " + packageName);
     }
 
-    private synchronized void handleNotificationPosted(
+    private synchronized boolean handleNotificationPosted(
             StatusBarNotification statusBarNotification) {
         String packageName = statusBarNotification.getPackageName();
         // 记录处理过的 postTime：轮询和系统回调共用，避免同一条通知被反复解析。
@@ -1084,23 +1245,23 @@ public class NotificationReaderService extends NotificationListenerService {
                 buildFingerprint(statusBarNotification));
 
         if (getPackageName().equals(packageName)) {
-            return;
+            return false;
         }
         if (!getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE)
                 .getBoolean(MainActivity.KEY_ENABLED, true)) {
             logSkip("disabled", packageName);
             recordSkip(packageName, "总开关已关闭");
-            return;
+            return false;
         }
         if (!isPackageAllowed(packageName)) {
             logSkip("allowlist", packageName);
             recordSkip(packageName, "不在白名单");
-            return;
+            return false;
         }
         if (isInDoNotDisturbWindow()) {
             logSkip("dnd", packageName);
             recordSkip(packageName, "处于勿扰时段");
-            return;
+            return false;
         }
 
         Notification notification = statusBarNotification.getNotification();
@@ -1108,32 +1269,33 @@ public class NotificationReaderService extends NotificationListenerService {
                 | Notification.FLAG_GROUP_SUMMARY)) != 0) {
             logSkip("ongoing", packageName);
             recordSkip(packageName, "常驻通知或分组摘要");
-            return;
+            return false;
         }
 
         if (!isBluetoothConnected()) {
             logSkip("no-bluetooth", packageName);
             recordSkip(packageName, "未连接蓝牙音频");
-            pendingAnnouncements.clear();
-            return;
+            synchronized (queueLock) {
+                pendingAnnouncements.clear();
+            }
+            return false;
         }
 
         String announcement = createAnnouncement(statusBarNotification);
         if (announcement == null) {
             logSkip("empty-text", packageName);
             recordSkip(packageName, "没有可读文字");
-            return;
+            return false;
         }
         if (!isNewNotification(statusBarNotification, announcement)) {
             logSkip("duplicate", packageName);
             recordSkip(packageName, "内容已播报过");
-            return;
+            return false;
         }
-        // 这里不要再调 drainAnnouncementQueue()：enqueueAnnouncement 是 post 到
-        // mainHandler 上执行的，此刻队列还是空的，先 drain 只会空跑一轮收尾，
-        // 随后入队却再没人触发投递 —— 表现就是「通知全入队、一条都不念」。
-        enqueueAnnouncement(statusBarNotification.getKey(), announcement,
-                statusBarNotification.getPostTime());
+        String announcementFingerprint = buildAnnouncementFingerprint(
+                statusBarNotification, announcement);
+        return enqueueAnnouncement(statusBarNotification.getKey(), announcement,
+                statusBarNotification.getPostTime(), announcementFingerprint);
     }
 
     /**
@@ -1150,11 +1312,103 @@ public class NotificationReaderService extends NotificationListenerService {
      * ArrayDeque 会丢条目，遍历时还可能抛 ConcurrentModificationException。
      * 所以入队本身也投递到 mainHandler，让「入队」与「投递」共用一条串行通道。
      */
-    private void enqueueAnnouncement(final String key, final String text, final long postTime) {
-        mainHandler.post(() -> enqueueAnnouncementLocked(key, text, postTime));
+    /**
+     * T6: 生成跨 notification key 的统一播报指纹。
+     * 优先使用稳定会话标识（shortcutId / conversationTitle / subText），
+     * 结合 packageName 与规范化后的标题/正文，不单独依赖 key 或 postTime。
+     */
+    private String buildAnnouncementFingerprint(
+            StatusBarNotification sbn, String composedAnnouncement) {
+        String pkg = sbn.getPackageName() == null ? "" : sbn.getPackageName().trim()
+                .toLowerCase(java.util.Locale.ROOT);
+        Notification notification = sbn.getNotification();
+        Bundle extras = notification != null ? notification.extras : null;
+        String shortcutId = "";
+        if (notification != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            String sc = notification.getShortcutId();
+            if (sc != null) {
+                shortcutId = normalizeForFingerprint(sc);
+            }
+        }
+        String conversation = "";
+        String title = "";
+        String body = "";
+        if (extras != null) {
+            conversation = normalizeForFingerprint(
+                    toText(extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)));
+            if (conversation.isEmpty()) {
+                conversation = normalizeForFingerprint(
+                        toText(extras.getCharSequence(Notification.EXTRA_SUB_TEXT)));
+            }
+            title = normalizeForFingerprint(
+                    toText(extras.getCharSequence(Notification.EXTRA_TITLE)));
+            String rawBody = toText(extras.getCharSequence(Notification.EXTRA_BIG_TEXT));
+            if (rawBody.isEmpty()) {
+                rawBody = toText(extras.getCharSequence(Notification.EXTRA_TEXT));
+            }
+            body = normalizeForFingerprint(rawBody);
+        }
+        String stableConv = !shortcutId.isEmpty() ? shortcutId : conversation;
+        String normComposed = normalizeForFingerprint(composedAnnouncement);
+        return pkg + "|" + stableConv + "|" + hashOf(title) + "|"
+                + hashOf(body) + "|" + hashOf(normComposed);
     }
 
-    private void enqueueAnnouncementLocked(String key, String text, long postTime) {
+    private String normalizeForFingerprint(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        return value.trim().replaceAll("\s+", " ").toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private void pruneDedupCacheLocked(Map<String, Long> cache, long now, long ttlMs) {
+        Iterator<Map.Entry<String, Long>> it = cache.entrySet().iterator();
+        while (it.hasNext()) {
+            if (now - it.next().getValue() > ttlMs) {
+                it.remove();
+            }
+        }
+        while (cache.size() > MAX_DEDUP_CACHE_SIZE) {
+            String oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> entry : cache.entrySet()) {
+                if (entry.getValue() < oldestTs) {
+                    oldestTs = entry.getValue();
+                    oldestKey = entry.getKey();
+                }
+            }
+            if (oldestKey == null) {
+                break;
+            }
+            cache.remove(oldestKey);
+        }
+    }
+
+    private void markCompletedFingerprintLocked(PendingAnnouncement item) {
+        if (item == null || item.summary || item.announcementFingerprint == null
+                || item.announcementFingerprint.isEmpty()) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        pruneDedupCacheLocked(recentCompletedFingerprints, now, COMPLETED_DEDUP_TTL_MS);
+        recentCompletedFingerprints.put(item.announcementFingerprint, now);
+    }
+
+    private boolean enqueueAnnouncement(final String key, final String text,
+            final long postTime, final String announcementFingerprint) {
+        boolean enqueued = enqueueAnnouncementLocked(key, text, postTime, announcementFingerprint);
+        if (enqueued) {
+            mainHandler.post(this::drainAnnouncementQueue);
+        }
+        return enqueued;
+    }
+
+    /**
+     * T6 & T5: 在 queueLock 保护下原子完成过期检查、跨 key/跨阶段判重与入队，
+     * 返回明确的入队结果供启动补获精确计数。
+     */
+    private boolean enqueueAnnouncementLocked(String key, String text, long postTime,
+            String announcementFingerprint) {
         long now = SystemClock.elapsedRealtime();
         // 进程被冻结时，通知回调会排队到解冻后才送达。这时 enqueuedAt 只是
         // 「刚收到」的时刻，而通知本身可能已经是十分钟前的了——验证码、导航、
@@ -1163,19 +1417,58 @@ public class NotificationReaderService extends NotificationListenerService {
         if (wallAge > MAX_QUEUE_AGE_MS) {
             Log.i(TAG, "drop stale notification, postTime age=" + (wallAge / 1000L) + "s");
             recordEvent("跳过 " + (wallAge / 1000L) + " 秒前的旧通知");
-            return;
+            return false;
         }
-        pendingAnnouncements.removeIf(item -> item.key.equals(key));
-        pendingAnnouncements.removeIf(item -> now - item.queuedAt > MAX_QUEUE_AGE_MS);
-        while (pendingAnnouncements.size() >= MAX_PENDING_ANNOUNCEMENTS) {
-            pendingAnnouncements.removeFirst();
+        String dupReason = null;
+        synchronized (queueLock) {
+            pruneDedupCacheLocked(recentAcceptedFingerprints, now, ACCEPTED_DEDUP_TTL_MS);
+            pruneDedupCacheLocked(recentCompletedFingerprints, now, COMPLETED_DEDUP_TTL_MS);
+
+            if (currentItem != null && announcementFingerprint != null
+                    && announcementFingerprint.equals(currentItem.announcementFingerprint)) {
+                dupReason = "currentItem";
+            }
+            if (dupReason == null && announcementFingerprint != null) {
+                for (PendingAnnouncement item : pendingAnnouncements) {
+                    if (announcementFingerprint.equals(item.announcementFingerprint)) {
+                        dupReason = "pendingQueue";
+                        break;
+                    }
+                }
+            }
+            if (dupReason == null && announcementFingerprint != null) {
+                Long acceptedAt = recentAcceptedFingerprints.get(announcementFingerprint);
+                if (acceptedAt != null && now - acceptedAt <= ACCEPTED_DEDUP_TTL_MS) {
+                    dupReason = "recentAccepted";
+                }
+            }
+            if (dupReason == null && announcementFingerprint != null) {
+                Long completedAt = recentCompletedFingerprints.get(announcementFingerprint);
+                if (completedAt != null && now - completedAt <= COMPLETED_DEDUP_TTL_MS) {
+                    dupReason = "recentCompleted";
+                }
+            }
+            if (dupReason == null) {
+                pendingAnnouncements.removeIf(item -> item.key.equals(key));
+                pendingAnnouncements.removeIf(item -> now - item.queuedAt > MAX_QUEUE_AGE_MS);
+                while (pendingAnnouncements.size() >= MAX_PENDING_ANNOUNCEMENTS) {
+                    pendingAnnouncements.removeFirst();
+                }
+                pendingAnnouncements.addLast(new PendingAnnouncement(
+                        key, text, now, now, postTime, announcementFingerprint));
+                if (announcementFingerprint != null) {
+                    recentAcceptedFingerprints.put(announcementFingerprint, now);
+                }
+            }
         }
-        pendingAnnouncements.addLast(new PendingAnnouncement(key, text, now, now, postTime));
+        if (dupReason != null) {
+            Log.d(TAG, "dedup reject (" + dupReason + "): fp=" + announcementFingerprint
+                    + " key=" + key);
+            return false;
+        }
         Log.i(TAG, "queued: " + text);
         recordEvent("入队播报：" + (text.length() > 40 ? text.substring(0, 40) + "…" : text));
-        // 入队与投递必须在同一个线程里紧挨着做：入队在这里完成，
-        // 投递也从这里发起，队列才不会被「先投递、后入队」的时序饿死。
-        drainAnnouncementQueue();
+        return true;
     }
 
     /**
@@ -1641,7 +1934,11 @@ public class NotificationReaderService extends NotificationListenerService {
             // 上一条刚念完（token 已清空）：引擎空闲但会话还在，允许继续投递
             speechPhase = SpeechPhase.IDLE;
         }
-        if (pendingAnnouncements.isEmpty()) {
+        boolean queueEmpty;
+        synchronized (queueLock) {
+            queueEmpty = pendingAnnouncements.isEmpty();
+        }
+        if (queueEmpty) {
             endSpeechSession();
             return;
         }
@@ -1667,9 +1964,16 @@ public class NotificationReaderService extends NotificationListenerService {
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        collapseStaleIntoSummary(now);
-        while (!pendingAnnouncements.isEmpty()) {
-            PendingAnnouncement item = pendingAnnouncements.removeFirst();
+        PendingAnnouncement item;
+        synchronized (queueLock) {
+            collapseStaleIntoSummary(now);
+            item = pendingAnnouncements.pollFirst();
+            if (item != null) {
+                // 取出瞬间即占位 currentItem，防止并发入队在 speak() 前漏判重
+                currentItem = item;
+            }
+        }
+        if (item != null) {
             int dropped = 0;
             if (now - item.queuedAt > MAX_QUEUE_AGE_MS) {
                 Log.i(TAG, "drop stale announcement");
@@ -1683,7 +1987,11 @@ public class NotificationReaderService extends NotificationListenerService {
             }
             // 失败且这条已过期被丢弃时队列会是空的：会话必须收掉，
             // 否则焦点和提升后的音量一直挂着。
-            if (pendingAnnouncements.isEmpty()) {
+            boolean emptyAfterFail;
+            synchronized (queueLock) {
+                emptyAfterFail = pendingAnnouncements.isEmpty();
+            }
+            if (emptyAfterFail) {
                 endSpeechSession();
             }
             return;
@@ -1733,7 +2041,7 @@ public class NotificationReaderService extends NotificationListenerService {
         }
         PendingAnnouncement summary =
                 new PendingAnnouncement("__summary__", "已跳过 " + stale + " 条未播报的通知",
-                        now, now, 0L);
+                        now, now, 0L, null);
         summary.summary = true;
         summary.summaryCount = stale;
         pendingAnnouncements.addFirst(summary);
@@ -1755,6 +2063,11 @@ public class NotificationReaderService extends NotificationListenerService {
     private boolean speak(PendingAnnouncement item) {
         if (textToSpeech == null) {
             Log.e(TAG, "speak: TTS instance is null.");
+            synchronized (queueLock) {
+                if (currentItem == item) {
+                    currentItem = null;
+                }
+            }
             // 引擎被回收但队列还在：回队等初始化重试，别把这条当已播报吞掉
             requeueForRetry(item, 3000L);
             return false;
@@ -1764,6 +2077,11 @@ public class NotificationReaderService extends NotificationListenerService {
             if (!requestAudioFocus()) {
                 Log.w(TAG, "speak: could not obtain audio focus.");
                 recordEvent("播报被跳过：音频焦点被其他应用占用，稍后重试");
+                synchronized (queueLock) {
+                    if (currentItem == item) {
+                        currentItem = null;
+                    }
+                }
                 requeueForRetry(item, 3000L);
                 return false;
             }
@@ -1829,7 +2147,9 @@ public class NotificationReaderService extends NotificationListenerService {
             return;
         }
         item.retryCount++;
-        pendingAnnouncements.addFirst(item);
+        synchronized (queueLock) {
+            pendingAnnouncements.addFirst(item);
+        }
         mainHandler.postDelayed(this::drainAnnouncementQueue, delayMs);
     }
 
@@ -1913,7 +2233,12 @@ public class NotificationReaderService extends NotificationListenerService {
             return;
         }
         activeToken = null;
-        currentItem = null;
+        synchronized (queueLock) {
+            if (!failed) {
+                markCompletedFingerprintLocked(currentItem);
+            }
+            currentItem = null;
+        }
         if (failed) {
             speakFailStreak++;
             if (speakFailStreak >= MAX_SPEAK_FAIL_STREAK) {
@@ -1942,7 +2267,9 @@ public class NotificationReaderService extends NotificationListenerService {
     private void finishSession(boolean delayRestore) {
         cancelGuards();
         activeToken = null;
-        currentItem = null;
+        synchronized (queueLock) {
+            currentItem = null;
+        }
         speechPhase = SpeechPhase.IDLE;
         sessionActive = false;
         abandonAudioFocus();
@@ -2137,14 +2464,17 @@ public class NotificationReaderService extends NotificationListenerService {
         int summaryCount;
         /** 通知系统的发布时间（墙钟毫秒）：冻结期间积压的回调靠它识别真实新旧。 */
         final long postTime;
+        /** 跨 notification key 的统一播报内容指纹，用于队列层原子去重。 */
+        final String announcementFingerprint;
 
         PendingAnnouncement(String key, String text, long enqueuedAt, long queuedAt,
-                long postTime) {
+                long postTime, String announcementFingerprint) {
             this.key = key;
             this.text = text;
             this.enqueuedAt = enqueuedAt;
             this.queuedAt = queuedAt;
             this.postTime = postTime;
+            this.announcementFingerprint = announcementFingerprint;
         }
     }
 

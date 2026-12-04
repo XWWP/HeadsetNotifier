@@ -69,6 +69,9 @@ public class MainActivity extends Activity {
     static final int DIVIDER_COLOR = 0xFFF0F0F0;
 
     static volatile boolean isForeground;
+    /** 进程级三态缓存：null=未探测 / TRUE=方法存在 / FALSE=方法不存在。 */
+    private static Boolean sCanUseNotificationFunctionAvailable;
+    private static String sSensitiveProbeSummary = "未探测";
 
     private static final int REQUEST_PERMISSIONS = 1001;
     private static final int REQUEST_PICK_APPS = 1002;
@@ -1372,6 +1375,7 @@ public class MainActivity extends Activity {
 
         report.append("\n【运行时状态】\n");
         report.append(NotificationReaderService.describeRuntime()).append("\n");
+        report.append(sensitiveProbeDetail()).append("\n");
 
         report.append("\n【进程存活情况】\n");
         String interruptions = NotificationReaderService.getInterruptionLog(this);
@@ -1540,8 +1544,23 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    static String sensitiveProbeDetail() {
+        String state;
+        if (sCanUseNotificationFunctionAvailable == null) {
+            state = "未探测";
+        } else if (sCanUseNotificationFunctionAvailable) {
+            state = "可用";
+        } else {
+            state = "不可用（已缓存跳过）";
+        }
+        return "· 敏感通知反射探测：" + state + " — " + sSensitiveProbeSummary;
+    }
+
     /** 反射问 NotificationManager#canUseNotificationFunction，拿不到就返回 null。 */
     private Boolean checkSensitiveByNotificationFunction() {
+        if (Boolean.FALSE.equals(sCanUseNotificationFunctionAvailable)) {
+            return null;
+        }
         try {
             android.app.NotificationManager manager = (android.app.NotificationManager)
                     getSystemService(NOTIFICATION_SERVICE);
@@ -1550,12 +1569,25 @@ public class MainActivity extends Activity {
             }
             java.lang.reflect.Method method = android.app.NotificationManager.class
                     .getMethod("canUseNotificationFunction", String.class);
+            sCanUseNotificationFunctionAvailable = Boolean.TRUE;
             Object result = method.invoke(manager,
                     "android.access_internally_sent_notifications");
+            sSensitiveProbeSummary = "canUseNotificationFunction 返回 " + result;
             return result instanceof Boolean ? (Boolean) result : null;
+        } catch (NoSuchMethodException exception) {
+            sCanUseNotificationFunctionAvailable = Boolean.FALSE;
+            sSensitiveProbeSummary = exception.getClass().getSimpleName()
+                    + ": " + exception.getMessage();
+            android.util.Log.i("AirAnnounce",
+                    "canUseNotificationFunction unavailable on this build");
+            return null;
         } catch (Throwable throwable) {
-            android.util.Log.w("AirAnnounce",
-                    "canUseNotificationFunction not reachable", throwable);
+            sSensitiveProbeSummary = throwable.getClass().getSimpleName()
+                    + ": " + throwable.getMessage();
+            android.util.Log.i("AirAnnounce",
+                    "canUseNotificationFunction probe failed: "
+                            + throwable.getClass().getSimpleName()
+                            + ": " + throwable.getMessage());
             return null;
         }
     }
