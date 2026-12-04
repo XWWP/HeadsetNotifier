@@ -135,7 +135,7 @@ git show origin/ci-status:ci-status.txt
 | `scripts/measure.sh` | 冻结采样脚本：一次跑完输出样本数、实际 vs 设定间隔、frozen=1 占比与模式切换次数，替代人工扒日志手算 |
 | `docs/archive/MEASUREMENT-INTERVAL.md` | 5 秒 vs 20 秒、亮屏 vs 息屏四组对照（40 分钟 / 1100+ 样本，全部 0 次冻结），含方法学更正与局限 |
 
-| `docs/REVIEW-BRIEF.md` | 给外部 AI 的审查说明（三段式：环境事实 / 已定案 / 重点审），接手做评审时直接复制给对方 |
+| `docs/AI-REVIEW-PROMPT.md` | 给外部 AI 的审查提示词（环境事实 / 已定案 / 重点审 + 审查规则），接手做评审时整段复制给对方 |
 | `docs/archive/` | 已处置的一次性报告与原始测量数据，清单见该目录 README |
 
 接手时如果要做功耗相关改动，**先读处置记录**，里面写清了哪些提案已经被否掉、为什么否，避免重复讨论。
@@ -287,6 +287,10 @@ isForeground=true types=0x00000010
 
 ## 2026-11-24：音量恢复重做（2.8.7 / versionCode 37）
 
+> **本节方案已于 2.9.3 整体回退（提交 `a07735c`），`VolumeBoost` / `VolumeKeyBridge` /
+> `VolumeRestoreReceiver` 三个文件均已删除。留档目的是记录「为什么这条路走不通」，
+> 不要把下面的做法当成现行实现。现行实现见文末 2.9.6 一节。**
+
 ### 问题
 
 真机取证：`STREAM_MUSIC` 为 `Max:160`、`bt_a2dp:40`，`STREAM_ASSISTANT` 为 `Max:16`、`bt_a2dp:7`，两者是独立 Volume Group。旧实现固定改 `STREAM_MUSIC`，而 TTS 用 `USAGE_ASSISTANT` 播放，属于「改一条流、响另一条流」；再加上 `setStreamVolume` 返回 void、写回零校验、`savedMusicVolume` 无条件清零，用户体感就是「播报音量经常调不回去」。
@@ -352,5 +356,5 @@ isForeground=true types=0x00000010
 5. 文件字段注释补全六段，`isPresent` / `recoverIfNeeded` 的长度校验从 5 段收紧到 6 段
    （本文件自引入起就是六段，五段只可能是半截写入），顺带去掉 `recoverIfNeeded` 里冗余的 `>= 6` 分支。
 
-同时新增 `docs/REVIEW-BRIEF.md`：给外部 AI 的审查说明，含五条只能由实测得到的环境事实、
+同时新增 `docs/AI-REVIEW-PROMPT.md`：给外部 AI 的审查提示词，含五条只能由实测得到的环境事实、
 已定案清单（避免评审重复翻旧账）、七条已知未解决项与审查格式约束。

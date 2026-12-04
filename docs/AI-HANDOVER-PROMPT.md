@@ -11,7 +11,7 @@
 ## 项目
 
 - 仓库：https://github.com/XWWP/HeadsetNotifier （公开，分支 `main`）
-- 当前基线：app `2.8.6` / `36`，模块 `v1.13` / `14`（以 `app/build.gradle.kts` 与 `keepalive/module.prop` 为准）
+- 当前基线：**以 `app/build.gradle.kts` 与 `keepalive/module.prop` 为准**，本文刻意不写死版本号（写死的数字会随发版过期，曾经就过期过）
 - 应用：「耳机通知播报」`com.sakura.airannounce`，连接蓝牙耳机时朗读新通知
 - 技术栈：纯 Java + Android framework API，**无 XML 布局、无第三方 UI 库**；界面全在 `MainActivity` 里用代码构建
 - 构建：Gradle 8.10.2 + AGP 8.8.2 + JDK 21，`compileSdk 35 / minSdk 26 / targetSdk 34`
@@ -63,7 +63,7 @@ diff --git a/... b/...
 
 ## 版本号规则
 
-- 改应用行为：`app/build.gradle.kts` 的 `versionCode` +1、`versionName` 递增（当前 22 / 2.7.5）
+- 改应用行为：`app/build.gradle.kts` 的 `versionCode` +1、`versionName` 递增（现值见该文件，本文不写死）
 - 只改文档：不动版本号
 - 我会在应用 patch 后打 tag（`vX.Y.Z`）触发 CI，所以**版本号必须和提交里写的一致**
 
