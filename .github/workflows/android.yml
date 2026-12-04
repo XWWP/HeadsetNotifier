@@ -223,6 +223,10 @@ jobs:
             echo "echo \"$APK_SHA  $APK_NAME\" | sha256sum -c"
             echo "echo \"$MODULE_SHA  $MODULE_ZIP\" | sha256sum -c"
             echo "$FENCE"
+            if [ -f release-extra.md ]; then
+              echo
+              cat release-extra.md
+            fi
           } > release-body.md
           cat release-body.md
 
