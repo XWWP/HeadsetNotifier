@@ -1358,7 +1358,7 @@ public class NotificationReaderService extends NotificationListenerService {
         if (value == null || value.isEmpty()) {
             return "";
         }
-        return value.trim().replaceAll("\s+", " ").toLowerCase(java.util.Locale.ROOT);
+        return value.trim().replaceAll("\\s+", " ").toLowerCase(java.util.Locale.ROOT);
     }
 
     private void pruneDedupCacheLocked(Map<String, Long> cache, long now, long ttlMs) {
