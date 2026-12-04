@@ -75,6 +75,11 @@
     不是「暂停就不还」）；`resumeFromPause()` 重试上限 `MAX_RESUME_ATTEMPTS = 8`（≈2 分钟），
     超限走与永久 LOSS 同一条出口（清积压 + `endSpeechSessionNow()`）。
     注意 `cancelGuards()` 只撤 TTS 的 start/finish 守卫，**不撤 `volumeSafetyRestore`**。
+    重试链是单条（字段 `resumeFromPauseTask`，投递前先 remove），不会并出多条链。
+14. `WakeReceiver` 的准入与判据（2.9.10）：导出广播靠
+    `android:permission="android.permission.DUMP"` 做门槛（shell 持有，第三方没有）；
+    提醒判据是 `isListenerBound()` 而不是「服务实例在」；`healAsync` 在已绑定时直接返回。
+    这三处都被评审提过并已修，重复提会记为无效条目。
 
 ## 四、重点审这些（已知未解决，按危险度排）
 
@@ -170,6 +175,8 @@
   「被冻结」（只是停摆，`lastFingerprints` 仍在内存）；四.3 由「排除 `IMPORTANCE_MIN`」
   改为「对比四种候选信号各自的风险」；已定案第 12 条只定死 `pauseSpeechSession()` 本身，
   暂停期音量兜底与 `resumeFromPause()` 无上限重试另立第 8 条。
+- 2026-12-04 四轮（2.9.10）：补 2.9.10 修掉的四处进「已定案」第 14 条
+  （`WakeReceiver` 的 DUMP 门槛、`maybeAlert` 判据、`healAsync` 绑定守卫、续播单链）。
 - 2026-12-04 三轮（2.9.9）：第 8 条落地并从待审移除——先纠正一处误判（`cancelGuards()`
   撤的是 TTS 守卫，暂停期音量本来就有 120 秒兜底，并非永久卡高位），再把窗口收紧到 45 秒、
   给 `resumeFromPause()` 加上限，并入「已定案」第 13 条。

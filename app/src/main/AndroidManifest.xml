@@ -70,9 +70,13 @@
         <!-- 只给 root 守护脚本用的唤醒入口：显式广播拉起进程并启动前台服务，
              避免脚本用 am start-activity 弹界面/亮屏。无 intent-filter，
              只能被显式组件广播命中。 -->
+        <!-- 导出广播是 root 守护拉起进程的唯一入口。加 DUMP 门槛：shell（am broadcast）
+             持有 android.permission.DUMP（本机实测 granted=true），普通第三方应用没有，
+             于是既保住守护通道，又挡住其它 App 拿组件名硬发广播刷拉起。 -->
         <receiver
             android:name=".WakeReceiver"
-            android:exported="true" />
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
         <receiver
             android:name=".BluetoothStateReceiver"
             android:exported="false">

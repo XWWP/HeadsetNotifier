@@ -32,9 +32,11 @@ public class WakeReceiver extends BroadcastReceiver {
         MainActivity.syncKeepAlive(context);
         // 这条路径不依赖前台服务：2026-11-19 的死锁里前台服务起不来，
         // 只有广播还能到达，所以修监听和发提醒都得在这儿也做一遍。
-        if (!ListenerHeal.healAsync(context)) {
-            NotificationReaderService.requestRebindIfNeeded(context);
-        }
+        ListenerHeal.healAsync(context);
+        // 不再拿 healAsync 的返回值当闸门：那条路径是异步的，返回值只能说明「有没有起线程」，
+        // 说明不了「有没有人真的把切换做掉」。requestRebindIfNeeded 自己有 rebindChainRunning
+        // 节流，重复调用是安全的，所以这里无条件兜一次。
+        NotificationReaderService.requestRebindIfNeeded(context);
         maybeAlert(context);
     }
 
@@ -43,7 +45,10 @@ public class WakeReceiver extends BroadcastReceiver {
      * 2026-11-19 那次哑火 20 分钟没人知道，用户只能自己去翻诊断页。
      */
     private static void maybeAlert(Context context) {
-        boolean bound = NotificationReaderService.getInstance() != null;
+        // 判据必须是「绑定」而不是「实例在」：进程被冻住又解冻、或者绑定掉了但进程还活着时，
+        // getInstance() 会一直返回非空，于是 downSince 被反复清掉，掉线 10 分钟永远提醒不出来
+        // （KeepAliveService 早就改用 isListenerBound()，这里之前漏了）。
+        boolean bound = NotificationReaderService.isListenerBound();
         android.content.SharedPreferences prefs =
                 context.getSharedPreferences(MainActivity.PREFERENCES_NAME, Context.MODE_PRIVATE);
         if (bound) {

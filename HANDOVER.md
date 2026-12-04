@@ -344,6 +344,36 @@ isForeground=true types=0x00000010
 - `a91e1b1`：修复两处致命回归（`onDone` 清 `activeToken` 后忘复位 `speechPhase` 导致 `drain` 自锁；
   入队 post 到 `mainHandler` 后 binder 线程的 `drain` 先于入队执行）。装机 2.9.5 实测连续会话 s3→s4→s5→s6 正常。
 
+### 2.9.10（51）：监听提醒判据、导出广播门槛、续播单链、兜底写序
+
+Claude 三轮核对提出的四处，都是真问题：
+
+- `WakeReceiver.maybeAlert` 用 `getInstance() != null` 判绑定。进程活着但绑定掉了时它恒为真，
+  `listener_down_since_ms` 被反复清掉，掉线 10 分钟的提醒永远出不来。
+  改为 `NotificationReaderService.isListenerBound()`（`KeepAliveService` 早就改了，这里漏了）。
+- `ListenerHeal.healAsync` 恒返回 `true`，于是 `WakeReceiver` 里那句
+  `if (!healAsync(...)) requestRebindIfNeeded(...)` 永远走不到兜底。
+  现在返回值不再当闸门：`WakeReceiver` 无条件兜一次（`rebindChainRunning` 自带节流，
+  重复调用安全）；`healAsync` 内部加绑定守卫，已绑定时直接返回，避免每次心跳都走一遍
+  `disallow / allow` 切换、自己制造断线窗口。
+- `WakeReceiver` 原来是 `exported="true"` 且无权限。加
+  `android:permission="android.permission.DUMP"`：本机实测 shell 持有 DUMP
+  （`dumpsys package com.android.shell` 里 `android.permission.DUMP: granted=true`），
+  守护的 `am broadcast` 照常到达；第三方应用没有这个权限，拿组件名硬发会被 AMS 拒。
+  实测证据：`am force-stop` 之后发同一条广播，进程以
+  `reason=BROADCAST startType=COLD wasForceStopped=true` 冷启动（PID 19739），
+  `Broadcast completed: result=0`，没有 SecurityException。
+- `resumeFromPause` 每次 `postDelayed(this::resumeFromPause, …)` 都新建 Runnable，
+  `removeCallbacks` 对不上，几次短暂抢占就会并出多条重试链、共用同一个 `resumeFailStreak`，
+  8 次上限被几条链一起吃掉、提前放弃。改为字段 `resumeFromPauseTask`，三个投递点都先
+  remove 再 post，全程只有一条链。
+- `SpeechVolumeGuard.recoverIfNeeded` 原来无条件先 `file.delete()` 再 `setStreamVolume`，
+  写失败就落得「记录没了、音量还在高位」，兜底彻底失效。改为分支内删、写成功才删，
+  与 `restoreVolumeAfterSpeech` 同一条原则。
+
+遗留待办（Claude 同意「不急」）：同一副耳机重连后 `AudioDeviceInfo.getId()` 是否稳定，
+尚未实测；`deviceId` 只作准入条件的语义不变。
+
 ### 2.9.9（50）：暂停态音量窗口与焦点重试上限
 
 审查清单里「暂停期音量 + `resumeFromPause()` 无上限」这条落地。先纠正一处误判：

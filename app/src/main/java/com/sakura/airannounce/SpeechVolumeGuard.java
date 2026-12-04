@@ -221,17 +221,22 @@ final class SpeechVolumeGuard {
         }
         try {
             int current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-            file.delete();
             if (Math.abs(current - target) > VOLUME_TOLERANCE) {
-                // 用户自己拧过音量：他的选择优先，原值已经没意义了
+                // 用户自己拧过音量：他的选择优先，原值已经没意义了，记录直接作废
+                file.delete();
                 Log.i(TAG, "volume marker dropped: user changed volume "
                         + target + " -> " + current);
                 return false;
             }
             if (current == original) {
+                // 已经是原值，没什么可写回
+                file.delete();
                 return false;
             }
+            // 写成功才删记录：先前是无条件先删再写，setStreamVolume 抛异常就落得
+            // 「记录没了、音量还在高位」，兜底彻底失效（与 restoreVolumeAfterSpeech 同源）。
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0);
+            file.delete();
             Log.i(TAG, "volume restored from disk marker: " + current + " -> " + original);
             NotificationReaderService.recordEvent(
                     "音量兜底：上次播报没还原，已恢复为 " + original);

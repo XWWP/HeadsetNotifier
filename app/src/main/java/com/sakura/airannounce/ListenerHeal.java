@@ -156,6 +156,11 @@ final class ListenerHeal {
      *         false 表示没有可用通道或正在冷却，调用方应退回 requestRebind。
      */
     static boolean healAsync(final Context context) {
+        // 已经绑着就什么都不用做：WakeReceiver、KeepAliveService 自检、守护心跳三条路径都会
+        // 调进来，没有这道闸门时每一次心跳都要走一遍 disallow/allow 切换，等于自己制造断线窗口。
+        if (NotificationReaderService.isListenerBound()) {
+            return false;
+        }
         if (SystemClock.elapsedRealtime() < blockedUntilMs) {
             return false;
         }

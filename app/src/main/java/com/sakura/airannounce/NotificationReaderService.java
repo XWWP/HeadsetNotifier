@@ -593,6 +593,14 @@ public class NotificationReaderService extends NotificationListenerService {
     private long lastCallbackMs;
     /** 暂停态连续拿不到焦点的次数。超过 {@link #MAX_RESUME_ATTEMPTS} 就放弃本次会话。 */
     private int resumeFailStreak;
+    /**
+     * 续播重试用的固定 Runnable。
+     *
+     * 之前每次 `postDelayed(this::resumeFromPause, …)` 都会新建一个 Runnable，
+     * `removeCallbacks` 永远对不上，几次短暂抢占就会并出好几条重试链，共用同一个
+     * `resumeFailStreak`，于是 8 次上限会被几条链一起吃掉、提前放弃。
+     */
+    private final Runnable resumeFromPauseTask = this::resumeFromPause;
     private long lastBluetoothCheckMs;
     private volatile boolean lastBluetoothState;
     /** 音频设备回调已经给出过状态时置 true，之后不再定时查 binder。 */
@@ -1963,6 +1971,8 @@ public class NotificationReaderService extends NotificationListenerService {
         speechPhase = SpeechPhase.PAUSED;
         abandonAudioFocus();
         resumeFailStreak = 0;
+        // 只保留一条重试链
+        mainHandler.removeCallbacks(resumeFromPauseTask);
         // 暂停不还音量（续播要接得上），但把兜底窗口从 120 秒收紧到 45 秒：
         // 长通话里耳机音量一直抬着，主人听着别人说话却不知道自己在多大音量上。
         if (savedMusicVolume >= 0) {
@@ -1992,7 +2002,8 @@ public class NotificationReaderService extends NotificationListenerService {
             }
             Log.i(TAG, "resume deferred (" + resumeFailStreak + "/" + MAX_RESUME_ATTEMPTS
                     + "): audio focus still held by others.");
-            mainHandler.postDelayed(this::resumeFromPause, RESUME_RETRY_MS);
+            mainHandler.removeCallbacks(resumeFromPauseTask);
+            mainHandler.postDelayed(resumeFromPauseTask, RESUME_RETRY_MS);
             return;
         }
         resumeFailStreak = 0;
@@ -2088,7 +2099,8 @@ public class NotificationReaderService extends NotificationListenerService {
         // 暂停由外界造成，队列年龄顺延（有上限），别因此把整批消息丢掉
         deferQueueAge();
         recordEvent("焦点被短暂抢占，已暂停，稍后继续");
-        mainHandler.postDelayed(this::resumeFromPause, 5000L);
+        mainHandler.removeCallbacks(resumeFromPauseTask);
+        mainHandler.postDelayed(resumeFromPauseTask, 5000L);
     }
 
     private void abandonAudioFocus() {
