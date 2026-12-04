@@ -344,6 +344,21 @@ isForeground=true types=0x00000010
 - `a91e1b1`：修复两处致命回归（`onDone` 清 `activeToken` 后忘复位 `speechPhase` 导致 `drain` 自锁；
   入队 post 到 `mainHandler` 后 binder 线程的 `drain` 先于入队执行）。装机 2.9.5 实测连续会话 s3→s4→s5→s6 正常。
 
+### 2.9.7（48）：磁贴崩溃与守护侧六段读取
+
+Claude 二轮核对提出的两条，都是真缺陷：
+
+- `AnnounceTileService.openMainActivity()` 用 `startActivityAndCollapse(Intent)`。
+  Android 14（API 34）对 targetSdk >= 34 的应用在这个重载上抛 `UnsupportedOperationException`，
+  而「未授权时点磁贴」是唯一会走到它的路径——撤掉通知使用权之后再点一下磁贴，进程直接崩在
+  `TileService` 里。改为 34 及以上走 `startActivityAndCollapse(PendingIntent)`，低版本保留 Intent 重载。
+- `keepalive/service.sh` 读音量标记时只 `read` 五段，而文件是六段：`read` 会把剩下的
+  `"bt 42"` / `"other -1"` 整个塞进 `V_KIND`，于是 `[ "$V_KIND" = "bt" ]` 永远不成立，
+  守护侧的设备校验静默失效（耳机已拔也会去 `wake_app`）。改为读六段，模块升 v1.18 / 19。
+
+`resumeFromPause()` 的无限重试与暂停期音量兜底**未在本版处理**，已记入
+`docs/AI-REVIEW-PROMPT.md` 第四部分第 8 条待审。
+
 ### 2.9.6（46）：`SpeechVolumeGuard` 与主路径口径对齐
 
 `a07735c` 的实测把旧 guard 的假设否掉了：应用写得进、也读得回。改动五处：

@@ -70,24 +70,38 @@
 10. `isNewNotification()` 必须看 `postTime` 是否前进：只看文本会吞掉同一人连发的相同消息。
 11. `KeepAliveService.stop()` 先置 `running = false` 是有意的，用来挡 stop 与蓝牙重连广播之间的
     check-then-act 竞态（`onDestroy` 要等系统调度）。
-12. `pauseSpeechSession()` 不还原音量：会话还要续播，还原会让声音掉一下再抬回去。
+12. `pauseSpeechSession()` **本身**不还原音量：会话还要续播，还原会让声音掉一下再抬回去。
+    这条只覆盖该函数的行为，暂停期间的音量兜底与 `resumeFromPause()` 的重试上限是另外的问题，
+    见第四部分第 8 条。
 
 ## 四、重点审这些（已知未解决，按危险度排）
 
-1. **轮询基线会吞掉「本应用不在场期间」的通知**。`pollActiveNotifications()` 首次轮询只建基线
-   （`pollInitialized`），把当时的通知登记成「已存在、不播报」；进程被杀、被冻结、或耳机断开重连
-   （`onListenerConnected` 复位基线）之后重建基线时，这段时间到达的通知就永久丢掉。
-   用户感知是「刚才那几条没念」，不是「全念了一遍」。
-   待审：基线建立时如何区分「本来就躺着的老通知」与「本应用不在时新来的」。难点是 `postTime`
-   并非唯一标识（IM 合并、进度条都会刷新它），需要 `key + 内容指纹` 与基线时刻的组合判据；
+1. **轮询基线只漏一种场景：耳机一直连着、进程被杀后重启**。`pollActiveNotifications()` 首次轮询
+   只建基线（`pollInitialized`），把当时的通知登记成「已存在、不播报」。基线复位只发生在
+   `stopPolling()`（耳机断开、关掉开关）与门禁分支（`resetPollingState`），`onListenerConnected`
+   不碰它——它调 `syncPollingWithBluetooth()` 把轮询拉回最快档并立刻补跑一轮，所以重绑窗口里
+   到达的通知，在进程没死时是能被补上的。冻结也不丢基线：只是停摆，`lastFingerprints` 还在内存里，
+   解冻后下一轮轮询就补。
+   耳机断开期间的旧通知不补是第三部分第 5 条，属于有意取舍，本身不算缺口。
+   所以真正缺的只有一种：**耳机一直连着，进程被杀（OOM、崩溃、覆盖安装）后重启重建基线，
+   死掉那段时间到达的通知被吞**。用户感知是「刚才那几条没念」，不是「全念了一遍」。
+   待审：重启时如何区分「本来就躺着的老通知」与「本应用不在时新来的」。难点是 `postTime`
+   并非唯一标识（IM 合并、进度条都会刷新它），需要 `key + 内容指纹` 与进程启动时刻的组合判据；
    同时评估它与 `isNewNotification()` 是否互斥。
 2. **`SpeechVolumeGuard` 与 `restoreVolumeAfterSpeech()` 的口径一致性**：两者已统一为 ±1 比对，
    漂移即弃权、写成功才删记录。请重走一遍所有出口（正常结束、焦点丢失、引擎重建、进程冻结后
    由 60 秒兜底或守护节拍接管），确认不存在「记录已删但音量仍在高位」的路径。
-3. **「已绑定但回调静默」没有探针**。绑定状态由 `isListenerBound()` 标志加守护侧 `dumpsys` 判，
-   `lastCallbackMs` 只用于诊断页 `describeRuntime()`，不参与判定。所以「掉绑定」能被发现，
-   「还绑着、但一条回调都不再来」发现不了——安静的手机和死掉的回调在日志上一样安静。
-   待审：在不靠 `IMPORTANCE_MIN` 自检通知（会打扰用户）的前提下，用什么低成本信号判出后者。
+3. **「已绑定但回调静默」缺少判据，请对比候选信号并给出取舍**。绑定状态由 `isListenerBound()`
+   标志加守护侧 `dumpsys` 判，`lastCallbackMs` 只用于诊断页 `describeRuntime()`，不参与判定。
+   所以「掉绑定」能被发现，「还绑着、但一条回调都不再来」发现不了——安静的手机和死掉的回调
+   在日志上一样安静。候选信号各有代价，请逐条评估风险后给结论：
+   - `IMPORTANCE_MIN` 自检通知：能正面证明回调通道通，代价是留一条常驻通知，且依赖
+     `POST_NOTIFICATIONS` 授权，用户一关就整条判据失效；
+   - ColorOS 息屏与待机延迟：息屏后本就可能长时间没有回调，判据必须带屏态与时段上下文，
+     否则夜里必然误报；
+   - 守护侧 `dumpsys notification`：只反映「绑定」状态，反映不出「回调还来不来」；
+   - 轮询补获本身就是下行信号：回调不来而 `pollActiveNotifications()` 一直补到东西，
+     说明回调通道断了、轮询还活着，两者的差值比任何自检探针都便宜。
 4. **`heal_inflight` 语义边界**：标记只证明「有过一次内部事务」，不足以证明用户这期间没主动撤权，
    120 秒窗口仍可能把用户的撤销改回去。
 5. **`deviceId` 只是准入条件**：`setStreamVolume` 没有设备参数，改的是当前路由的流，
@@ -99,6 +113,15 @@
    `onDone` 清 `activeToken` 后忘复位 `speechPhase`，而 `drain` 首行 `if (phase != IDLE) return` 自锁；
    以及入队 post 到 `mainHandler` 后，binder 线程里的 `drain` 先于入队执行。
    请沿每条出口重走，确认没有第三处同类自锁。
+8. **暂停期间音量卡在高位，且 `resumeFromPause()` 的重试没有上限**（按后果应排第 2，编号留在末尾
+   是为了不打乱前面的引用）。`pauseSpeechSession()` 会 `cancelGuards()` 撤掉超时守卫、又刻意不还原
+   音量；`resumeFromPause()` 在拿不到焦点时只 `postDelayed(this::resumeFromPause, 15_000L)`，
+   既无次数上限也无总时长上限。于是「对方长时间占着焦点」（长通话、持续导航）会让
+   `speechPhase` 一直停在 PAUSED、音量停在 boost 档位，直到焦点释放或 `endSpeechSessionNow()`。
+   队列那边的 60 秒过期守的是「念什么」，管不到「音量还抬着」。
+   待审：暂停态该不该单独挂一个与队列无关的音量租约；`resumeFromPause` 的重试该按次数、按时长
+   还是按焦点事件驱动；以及守护侧在「进程活着但音量已过期」时该不该介入（现在它只在
+   进程不在时才 `wake_app`）。
 
 ## 五、审查规则
 
@@ -148,3 +171,9 @@
   代码地图去掉行数（会随改动漂移）并补 `WakeReceiver` / `AnnounceTileService` / `ListenerAlert`；
   「已定案」补 5 条（`heal_inflight` 窗口、两份标记分置、`postTime` 前进、`stop()` 先落标志、
   暂停不还原音量）；`[V]` 改为「已被我提供的材料印证」。
+- 2026-12-04 二轮（Claude 再核）：四.1 收敛为唯一缺口「耳机一直连着 + 进程被杀后重启」，
+  删掉「onListenerConnected 复位基线」（实际不碰 `pollInitialized`，还会立刻补跑一轮）、
+  「耳机断开重连」（是已定案第 5 条的隐私取舍，列成缺口会前后矛盾）、
+  「被冻结」（只是停摆，`lastFingerprints` 仍在内存）；四.3 由「排除 `IMPORTANCE_MIN`」
+  改为「对比四种候选信号各自的风险」；已定案第 12 条只定死 `pauseSpeechSession()` 本身，
+  暂停期音量兜底与 `resumeFromPause()` 无上限重试另立第 8 条。

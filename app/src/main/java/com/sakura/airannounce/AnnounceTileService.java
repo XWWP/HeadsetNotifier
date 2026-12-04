@@ -1,5 +1,6 @@
 package com.sakura.airannounce;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -52,10 +53,25 @@ public class AnnounceTileService extends TileService {
         updateTile();
     }
 
+    /**
+     * 打开主界面。
+     *
+     * Android 14（API 34）起，`startActivityAndCollapse(Intent)` 对 targetSdk >= 34 的应用
+     * 直接抛 `UnsupportedOperationException` —— 本机 targetSdk 就是 34，而未授权时点磁贴正是
+     * 唯一会走到这里的路径，等于「撤了通知使用权之后再点一下磁贴，整个进程崩在 TileService 里」。
+     * 34 起改用 PendingIntent 重载；低版本继续用 Intent 重载，minSdk 26 覆盖得到。
+     */
     @SuppressWarnings("deprecation")
     private void openMainActivity() {
         Intent intent = new Intent(this, MainActivity.class);
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            PendingIntent pending = PendingIntent.getActivity(
+                    this, 0, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            startActivityAndCollapse(pending);
+            return;
+        }
         startActivityAndCollapse(intent);
     }
 

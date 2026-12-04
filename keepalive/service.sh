@@ -456,7 +456,10 @@ while true; do
     # 应用 boost 前会落盘 original target max leaseUntil kind。进程被冻进 freezer 时
     # 它自己的定时器跟着停摆，音量就停在抬高值上一直冲耳朵，只能靠这里收尾。
     if [ -f "$VOLUME_MARKER" ]; then
-        read -r V_ORIG V_TARGET V_MAX V_LEASE V_KIND < "$VOLUME_MARKER" 2>/dev/null
+        # 六段：original target max leaseUntil kind deviceId。
+        # 只读五段的话，read 会把剩下的 "bt 42" / "other -1" 整个塞进 V_KIND，
+        # 下面 [ "$V_KIND" = "bt" ] 永远不成立，设备校验这一层就静默失效了。
+        read -r V_ORIG V_TARGET V_MAX V_LEASE V_KIND V_DEVID < "$VOLUME_MARKER" 2>/dev/null
         case "$V_LEASE" in
         '' | *[!0-9]*) V_LEASE=0 ;;
         esac

@@ -16,8 +16,8 @@ android {
         applicationId = "com.sakura.airannounce"
         minSdk = 26
         targetSdk = 34
-        versionCode = 46
-        versionName = "2.9.6"
+        versionCode = 48
+        versionName = "2.9.7"
     }
 
     signingConfigs {
