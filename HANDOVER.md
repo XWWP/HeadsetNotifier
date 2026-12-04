@@ -86,7 +86,8 @@ git show origin/ci-status:ci-status.txt
 | `AppPickerActivity.java` | 白名单应用选择 |
 | `ShizukuChannel.java` | 无 root 时的降级通道（三条 shell 命令） |
 | `TextFormatter.java` | 播报文本清洗、验证码逐位展开 |
-| `VolumeBoost.java` | 播报音量提升与恢复：按 AudioAttributes 取流、写回校验、输出设备集校验 |
+| `SpeechVolumeGuard.java` | 播报音量提升的落盘保险：租约 + 设备 id + ±1 比对，供进程重启、60 秒自检、守护节拍三方补收 |
+| `ListenerHeal.java` / `ModuleChannel.java` / `RootChannel.java` | 监听自愈通道：root 走模块脚本，无 root 时才用 Shizuku |
 | `KeepAliveService.java` | 前台保活服务（仅连接耳机时存在） |
 | `AnnounceTileService.java` / `BluetoothStateReceiver.java` / `BootReceiver.java` | 快捷磁贴、蓝牙广播、开机 |
 | `keepalive/` | root 保活模块（Magisk / KernelSU / APatch），独立打包，不参与 APK 构建 |
@@ -102,7 +103,7 @@ git show origin/ci-status:ci-status.txt
 - **焦点分级**：`AUDIOFOCUS_LOSS` 清队列；`TRANSIENT` / `CAN_DUCK` 只停当前这句、保留队列 5 秒后续播。一刀切清队列会让一句导航语音吞掉整批消息。
 - **状态刷新只有一个入口**：`buildLayout()` 末尾会调 `updateStatus()`，别在别处手拼状态文本，否则重建后会退回写死的初值。
 - **保护标记 `files/active` 的语义**：只有 `KeepAliveService` 在前台时才刷新（内容写毫秒时间戳，mtime 同步更新）。不要在 `NotificationReaderService` 的心跳里刷——监听服务的线程活着不代表前台服务活着，那样模块会把「进程在」误判成「服务在」，`STALE_BLOCK` 就再也不会降频。模块 v1.12 起同时看内容时间戳与前台服务活性复核。
-- **音量改哪条流由 Attributes 决定**：`VolumeBoost` 用 `AudioAttributes.getVolumeControlStream()` 取流（`USAGE_ASSISTANT` → `STREAM_ASSISTANT`），不要在调用处硬编码 `STREAM_MUSIC`。ColorOS 上两条流是独立 Volume Group（实测 `STREAM_MUSIC` max 160、`STREAM_ASSISTANT` max 16），硬编码会出现「改了音乐流、响在助手流上」，用户怎么调都对不上。
+- **音量流固定 `STREAM_MUSIC`，这一项已经定案**：2.8.7 曾引入 `VolumeBoost` 按 `getVolumeControlStream()` 取流（`USAGE_ASSISTANT` → `STREAM_ASSISTANT`），但真机实测否掉了这条路——A2DP + LHDC 绝对音量下耳机只有一条音量、映射自 `STREAM_MUSIC`，应用抬 `STREAM_MUSIC` 会被 AVRCP 同步覆盖（`restore skipped: 160 -> 59`），写 `STREAM_ASSISTANT` 被 ROM 丢弃（`want=10 got=6`），`KEY_PARAM_VOLUME` 拉不动听感。2.9.1 固定回 `STREAM_MUSIC`，2.9.3 整体 revert 到 2.8.6 实现并删除 `VolumeBoost` / `VolumeKeyBridge` / `VolumeRestoreReceiver`（提交 `a07735c`）。两条流仍是独立 Volume Group（实测 `STREAM_MUSIC` max 160 `bt_a2dp:20`、`STREAM_ASSISTANT` max 16 `bt_a2dp:12`），换流提案按已否处理。
 - **prefs 监听已注册**：快捷磁贴改 `KEY_ENABLED` 会通过监听同步首页开关，改这块注意别造成回环。
 
 ## 已知未修（有意保留）
@@ -134,6 +135,7 @@ git show origin/ci-status:ci-status.txt
 | `scripts/measure.sh` | 冻结采样脚本：一次跑完输出样本数、实际 vs 设定间隔、frozen=1 占比与模式切换次数，替代人工扒日志手算 |
 | `docs/archive/MEASUREMENT-INTERVAL.md` | 5 秒 vs 20 秒、亮屏 vs 息屏四组对照（40 分钟 / 1100+ 样本，全部 0 次冻结），含方法学更正与局限 |
 
+| `docs/REVIEW-BRIEF.md` | 给外部 AI 的审查说明（三段式：环境事实 / 已定案 / 重点审），接手做评审时直接复制给对方 |
 | `docs/archive/` | 已处置的一次性报告与原始测量数据，清单见该目录 README |
 
 接手时如果要做功耗相关改动，**先读处置记录**，里面写清了哪些提案已经被否掉、为什么否，避免重复讨论。
@@ -309,3 +311,46 @@ isForeground=true types=0x00000010
 - 广播唤醒后 `KeepAliveService is now foreground`、`TTS ready`、`onListenerConnected`。
 - 现场音量保持 `STREAM_ASSISTANT=7/16`、`STREAM_MUSIC=15/160`，未播报时不产生写入。
 - 待验证：下次真实播报时确认日志出现 `volume boosted X -> Y (max 16, stream 11)` 与 `volume restored to X`。
+
+## 2026-11-24 ~ 12-04：2.9.0 → 2.9.6
+
+### 2.9.1（41）：`4145a06`
+
+播报前抬媒体音量恢复实际写入，流固定 `STREAM_MUSIC`；播放同时叠加 TTS `KEY_PARAM_VOLUME`。
+依据真机结论：A2DP + LHDC 绝对音量下耳机只有一条音量，映射自 `STREAM_MUSIC`，用户按键调的也是它；`STREAM_ASSISTANT` 对应用不可写。
+
+### 2.9.3（43）：`a07735c` —— 音量实现整体回退
+
+真机四条结论（保留在提交里备查）：
+
+- A2DP 绝对音量下播报响度最终由耳机侧音量决定；
+- 应用抬起 `STREAM_MUSIC` 会被 AVRCP 同步覆盖（`restore skipped: 160 -> 59`）；
+- 写 `STREAM_ASSISTANT` 被 ROM 丢弃（`want=10 got=6`）；
+- TTS `KEY_PARAM_VOLUME` 拉不动听感差异。
+
+多轮尝试后听感均不如 2.8.6 原实现，`app/` 代码回退到 `e1f8afc` 的音量逻辑，删除 `VolumeBoost` / `VolumeKeyBridge` / `VolumeRestoreReceiver`。
+注意：这次回退没有同步更新本文档，导致「代码结构」表与音量约定在此后又挂了一段时间的错误描述，2.9.6 一并修正。
+
+### 2.9.4（44）/ 2.9.5（45）
+
+- `ef5944f`：TTS 会话状态机（`SpeechPhase` + `sessionActive` + token `e<引擎>-s<会话>-<条目>-r<重试>-p<重播>`）、
+  监听自愈 `heal_inflight` 三档窗口（5 / 20 / 120 秒）、`SpeechVolumeGuard` 落盘保险首次引入（模块 v1.17）。
+- `3de438a`：按 GPT 交叉审查收紧四处——守卫时钟口径改用 `uptimeMillis`、入队与投递串行化、
+  引擎子进程改用 `pgrep -f`、补授权窗口。
+- `a91e1b1`：修复两处致命回归（`onDone` 清 `activeToken` 后忘复位 `speechPhase` 导致 `drain` 自锁；
+  入队 post 到 `mainHandler` 后 binder 线程的 `drain` 先于入队执行）。装机 2.9.5 实测连续会话 s3→s4→s5→s6 正常。
+
+### 2.9.6（46）：`SpeechVolumeGuard` 与主路径口径对齐
+
+`a07735c` 的实测把旧 guard 的假设否掉了：应用写得进、也读得回。改动五处：
+
+1. boost 后读回校验，按**实际达成档位**记账并 `refresh()`（写入被 AVRCP 覆盖时，旧的 `target` 是不实之值，
+   后续按它比对必然判成「用户拧过音量」而弃权）；
+2. `restoreVolumeAfterSpeech()` 复用 guard 的 ±1 判据，漂移即弃权（写回 `original` 会改坏耳机侧真值）；
+3. 恢复改为「写成功才 `clear()`」，与 boost 的「先落盘再改」同序，写失败把记录留给 60 秒兜底与守护节拍；
+4. `target` 语义在类注释里钉死为「本应用实际达成的档位」，不是用户耳机音量真值；
+5. 文件字段注释补全六段，`isPresent` / `recoverIfNeeded` 的长度校验从 5 段收紧到 6 段
+   （本文件自引入起就是六段，五段只可能是半截写入），顺带去掉 `recoverIfNeeded` 里冗余的 `>= 6` 分支。
+
+同时新增 `docs/REVIEW-BRIEF.md`：给外部 AI 的审查说明，含五条只能由实测得到的环境事实、
+已定案清单（避免评审重复翻旧账）、七条已知未解决项与审查格式约束。

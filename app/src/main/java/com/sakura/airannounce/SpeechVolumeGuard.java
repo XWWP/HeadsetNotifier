@@ -21,9 +21,14 @@ import java.io.IOException;
  *   - 前台保活服务每 60 秒的自检（{@link KeepAliveService}）
  *   - root 守护模块的 5 秒节拍（keepalive/service.sh）
  *
- * 文件格式（单行，空格分隔）：
+ * 文件格式（单行，空格分隔，共六段）：
  *
- *   original  target  max  leaseUntilWallMs  deviceKind
+ *   original  target  max  leaseUntilWallMs  deviceKind  deviceId
+ *
+ * **target 记的是「本应用实际达成的档位」，不是「用户耳机音量的真值」**：
+ * A2DP 绝对音量下耳机只有一条音量、映射自 STREAM_MUSIC，应用写进去的档位会被
+ * AVRCP 同步覆盖（实测 `restore skipped: 160 -> 59`）。所以 target 一旦漂移，
+ * 只能弃权，按漂移量去「修正」等于改用户耳机上的音量。
  *
  * 三个关键设计，都是为了不被自己误伤：
  *
@@ -42,8 +47,8 @@ final class SpeechVolumeGuard {
     static final String FILE_NAME = "volume_original";
     /** 应用侧判定「还来得及正常收尾」的宽限：boost 与落盘是同一动作，别自己打自己。 */
     private static final long APP_GRACE_MS = 5_000L;
-    /** 音量档位比对容差：A2DP 绝对音量换算会差一档。 */
-    private static final int VOLUME_TOLERANCE = 1;
+    /** 音量档位比对容差：A2DP 绝对音量换算会差一档。主路径复用同一判据，避免两处口径不一。 */
+    static final int VOLUME_TOLERANCE = 1;
 
     static final String DEVICE_BLUETOOTH = "bt";
     static final String DEVICE_OTHER = "other";
@@ -103,8 +108,8 @@ final class SpeechVolumeGuard {
         if (raw == null) {
             return false;
         }
-        String[] parts = raw.trim().split(" ");
-        if (parts.length < 5) {
+        String[] parts = raw.trim().split("\\s+");
+        if (parts.length < 6) {
             return false;
         }
         try {
@@ -163,8 +168,9 @@ final class SpeechVolumeGuard {
             return false;
         }
         String[] parts = raw.trim().split("\\s+");
-        if (parts.length < 5) {
-            // 旧格式或写坏了：删掉，别每 60 秒读一次垃圾
+        if (parts.length < 6) {
+            // 写坏或被截断：删掉，别每 60 秒读一次垃圾。
+            // 本文件从引入起就是六段，五段只可能是半截写入。
             file.delete();
             return false;
         }
@@ -178,9 +184,7 @@ final class SpeechVolumeGuard {
             target = Integer.parseInt(parts[1]);
             leaseUntil = Long.parseLong(parts[3]);
             deviceKind = parts[4];
-            if (parts.length >= 6) {
-                deviceId = Integer.parseInt(parts[5]);
-            }
+            deviceId = Integer.parseInt(parts[5]);
         } catch (RuntimeException exception) {
             file.delete();
             return false;

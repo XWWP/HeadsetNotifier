@@ -1238,10 +1238,25 @@ public class NotificationReaderService extends NotificationListenerService {
                 SpeechVolumeGuard.record(this, current, target, max,
                         System.currentTimeMillis() + VOLUME_SAFETY_TIMEOUT_MS);
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0);
+                // 读回校验：A2DP 绝对音量下写入会被 AVRCP 同步覆盖（实测 160 -> 59）。
+                // 记账必须用「实际达成值」，否则后面按想要的 target 比对必然判成
+                // 「用户自己拧过音量」而弃权，整段会话都在没提升过的音量里念完。
+                int applied = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+                boolean drifted = Math.abs(applied - target) > SpeechVolumeGuard.VOLUME_TOLERANCE;
+                if (drifted) {
+                    Log.i(TAG, "volume boosted but overridden: want " + target
+                            + " got " + applied + " (max " + max + ")");
+                    target = applied;
+                    boostedMusicVolume = target;
+                    SpeechVolumeGuard.refresh(this, current, target, max,
+                            System.currentTimeMillis() + VOLUME_SAFETY_TIMEOUT_MS);
+                } else {
+                    Log.i(TAG, "volume boosted " + current + " -> " + target + " (max " + max + ")");
+                }
                 armVolumeSafetyRestore();
-                Log.i(TAG, "volume boosted " + current + " -> " + target + " (max " + max + ")");
             } catch (RuntimeException exception) {
                 savedMusicVolume = -1;
+                boostedMusicVolume = -1;
                 SpeechVolumeGuard.clear(this);
                 Log.w(TAG, "volume boost failed", exception);
             }
@@ -1327,23 +1342,41 @@ public class NotificationReaderService extends NotificationListenerService {
     private void restoreVolumeAfterSpeech() {
         mainHandler.removeCallbacks(volumeSafetyRestore);
         int original = savedMusicVolume;
+        int target = boostedMusicVolume;
         savedMusicVolume = -1;
         boostedMusicVolume = -1;
         if (original < 0) {
-            // 本轮根本没提过音量：磁盘上那份记录不属于本进程，不能在这里删。
+            // 本轮根本没提过音量：磁盘上那份记录不属于本进程，不该在这里删。
             // 之前无条件 clear 会踩掉「另一个正在播报的会话」的租约，
             // 让对方的音量在念到一半时被兜底逻辑压回原值。
             return;
         }
-        // 只有确实还原了才删记录，否则下次启动会被当成「上次没还原」再改一次音量
-        SpeechVolumeGuard.clear(this);
-        if (audioManager != null) {
-            try {
-                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0);
-                Log.i(TAG, "volume restored to " + original);
-            } catch (RuntimeException exception) {
-                Log.w(TAG, "volume restore failed", exception);
-            }
+        if (audioManager == null) {
+            // 对象没了，把记录留给 60 秒兜底和守护节拍去收尾，别空手清账
+            return;
+        }
+        int current;
+        try {
+            current = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "volume read before restore failed", exception);
+            return;
+        }
+        if (target >= 0 && Math.abs(current - target) > SpeechVolumeGuard.VOLUME_TOLERANCE) {
+            // 档位已经漂走：AVRCP 把耳机侧音量同步上来了，或者用户自己拧过。
+            // 这时当前值才是有效真值，写回 original 会把主人耳机上的音量改坏
+            // （这就是 2.9.1 那次 `restore skipped: 160 -> 59` 之后回退的原因）。
+            SpeechVolumeGuard.clear(this);
+            Log.i(TAG, "volume restore skipped: " + target + " -> " + current);
+            return;
+        }
+        try {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0);
+            // 写成功才删记录，顺序与 boost 的「先落盘再改」一致
+            SpeechVolumeGuard.clear(this);
+            Log.i(TAG, "volume restored to " + original);
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "volume restore failed, marker kept", exception);
         }
     }
 
