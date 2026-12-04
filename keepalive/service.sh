@@ -152,9 +152,11 @@ flag_age() {
             fi
             ;;
         *)
-            # 13 位毫秒戳不要送进 $(( ))：busybox ash 的算术是 32 位有符号，
-            # 1795435782000 会溢出成 140652272，标记立刻被判成"4 年前"。
-            # 用字符串截掉后三位取秒，纯 POSIX 参数扩展，无溢出。
+            # 13 位毫秒戳不许直接送进 $(( ))：守护由 shebang 跑在 /system/bin/sh
+            # （MIRBSD KSH R59）上，它的算术是 32 位有符号，1795435782000 会绕成
+            # 139452272。注意方向别搞反：busybox ash 反而是 64 位（实测同一句得
+            # 1795435787000），这句注释早先写反了，照着它推会推错。
+            # 用字符串截掉后三位取秒，纯 POSIX 参数扩展，与 shell 位宽无关。
             [ ${#TS} -ge 13 ] && TS=${TS%???}
             echo $(( NOW - TS ))
             ;;
@@ -459,12 +461,22 @@ while true; do
         # 六段：original target max leaseUntil kind deviceId。
         # 只读五段的话，read 会把剩下的 "bt 42" / "other -1" 整个塞进 V_KIND，
         # 下面 [ "$V_KIND" = "bt" ] 永远不成立，设备校验这一层就静默失效了。
-        read -r V_ORIG V_TARGET V_MAX V_LEASE V_KIND V_DEVID < "$VOLUME_MARKER" 2>/dev/null
+        # 末尾的 _ 吞掉以后可能追加的列：read 会把剩余的整段塞给最后一个变量，
+        # 少了它就等于把 V_DEVID 变成一个带空格的串，设备比对又会静默失效。
+        read -r V_ORIG V_TARGET V_MAX V_LEASE V_KIND V_DEVID _ < "$VOLUME_MARKER" 2>/dev/null
         case "$V_LEASE" in
         '' | *[!0-9]*) V_LEASE=0 ;;
         esac
-        CUR_MS=$((NOW_S * 1000))
-        if [ -n "$V_ORIG" ] && [ "$CUR_MS" -ge $((V_LEASE + 5000)) ]; then
+        # 租约是 13 位毫秒戳，直接进 $(( )) 会撞上 32 位算术：守护由 shebang 跑在
+        # /system/bin/sh（MIRBSD KSH R59）上，实测 1795435782000+5000 得 139457272。
+        # 两边同模、差值只有 120 秒，比较结果碰巧仍然对，但这是靠巧合成立的。
+        # 统一截到秒再比，与 flag_age 的做法一致。
+        if [ ${#V_LEASE} -ge 13 ]; then
+            V_LEASE_S=${V_LEASE%???}
+        else
+            V_LEASE_S=$V_LEASE
+        fi
+        if [ -n "$V_ORIG" ] && [ "$NOW_S" -ge $((V_LEASE_S + 5)) ]; then
             if [ "$V_KIND" = "bt" ] && ! bt_audio_active; then
                 # 原值是耳机那一档。耳机不在时写进去会改扬声器那一档，
                 # 而耳机那一档还留在 boost 值上 —— 等设备回来再处理。
