@@ -344,6 +344,38 @@ isForeground=true types=0x00000010
 - `a91e1b1`：修复两处致命回归（`onDone` 清 `activeToken` 后忘复位 `speechPhase` 导致 `drain` 自锁；
   入队 post 到 `mainHandler` 后 binder 线程的 `drain` 先于入队执行）。装机 2.9.5 实测连续会话 s3→s4→s5→s6 正常。
 
+### 2.9.9（50）：暂停态音量窗口与焦点重试上限
+
+审查清单里「暂停期音量 + `resumeFromPause()` 无上限」这条落地。先纠正一处误判：
+`cancelGuards()` 只撤 `startGuard` / `finishGuard`，**不撤 `volumeSafetyRestore`**，
+所以暂停期音量本来就有 120 秒兜底，不是「永久卡在高位」。仍然收紧：
+
+- `pauseSpeechSession()` 把音量兜底从 120 秒收紧到 45 秒（`PAUSE_VOLUME_HOLD_MS`）。
+  暂停本身照旧不还原音量（会话要续播，还原会让声音掉一下再抬回去）。
+- `resumeFromPause()` 加 `resumeFailStreak`，超过 `MAX_RESUME_ATTEMPTS = 8`（≈2 分钟）
+  走与永久 LOSS 同一条出口：清积压 + `endSpeechSessionNow()`（撤焦点、还原音量）。
+  判据是日志里的 `resume deferred (n/8)` 与 `resume gave up after 8 attempts`。
+
+### 磁贴崩溃：无法点击时的替代证据（本机 QS 列表写不进去）
+
+ColorOS 的控制中心磁贴列表不跟 `sysui_qs_tiles` 走：`settings put`、
+`cmd statusbar add-tile`、`cmd statusbar set-tiles` 三种方式都写不进去
+（`settings get` 读回仍是原值，且我们这条从未出现在列表里），
+所以「撤权后手动点一次磁贴」这条复验路径在本机走不通。改用字节码 + 平台变更表：
+
+- `framework.jar` 的 `classes4.dex` 里 `TileService.startActivityAndCollapse(Intent)`：
+  `CompatChanges.isChangeEnabled(0xe691189)` 为真时
+  `new UnsupportedOperationException("startActivityAndCollapse: Starting activity from
+  TileService using an Intent is not allowed.")` 并 `throw`。
+  非目标 SDK 走的是 `startActivity(intent)` + `mService.onStartActivity(token)`。
+- `dumpsys platform_compat`：
+  `ChangeId(241766793; name=START_ACTIVITY_NEEDS_PENDING_INTENT; enableSinceTargetSdk=34)`
+- 本应用 `targetSdk = 34` → 该 change 启用 → 必然抛异常，而 `openMainActivity()`
+  没有 try-catch → 进程崩在 `TileService`。
+
+结论：2.9.7 的修复方向正确。`PendingIntent` 重载在字节码里是
+`public final whitelist startActivityAndCollapse(Landroid/app/PendingIntent;)V`，没有异常分支。
+
 ### 2.9.8（49 / 模块 v1.19 / 20）：守护侧 32 位算术与六列读取收口
 
 「守护脚本算术是不是 32 位」这件事我先判错过一次，实测才是准的：

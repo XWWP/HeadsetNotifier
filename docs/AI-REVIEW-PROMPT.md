@@ -71,8 +71,10 @@
 11. `KeepAliveService.stop()` 先置 `running = false` 是有意的，用来挡 stop 与蓝牙重连广播之间的
     check-then-act 竞态（`onDestroy` 要等系统调度）。
 12. `pauseSpeechSession()` **本身**不还原音量：会话还要续播，还原会让声音掉一下再抬回去。
-    这条只覆盖该函数的行为，暂停期间的音量兜底与 `resumeFromPause()` 的重试上限是另外的问题，
-    见第四部分第 8 条。
+13. 暂停态的两条边界已定（2.9.9）：音量兜底从 120 秒收紧到 45 秒（`PAUSE_VOLUME_HOLD_MS`，
+    不是「暂停就不还」）；`resumeFromPause()` 重试上限 `MAX_RESUME_ATTEMPTS = 8`（≈2 分钟），
+    超限走与永久 LOSS 同一条出口（清积压 + `endSpeechSessionNow()`）。
+    注意 `cancelGuards()` 只撤 TTS 的 start/finish 守卫，**不撤 `volumeSafetyRestore`**。
 
 ## 四、重点审这些（已知未解决，按危险度排）
 
@@ -113,15 +115,6 @@
    `onDone` 清 `activeToken` 后忘复位 `speechPhase`，而 `drain` 首行 `if (phase != IDLE) return` 自锁；
    以及入队 post 到 `mainHandler` 后，binder 线程里的 `drain` 先于入队执行。
    请沿每条出口重走，确认没有第三处同类自锁。
-8. **暂停期间音量卡在高位，且 `resumeFromPause()` 的重试没有上限**（按后果应排第 2，编号留在末尾
-   是为了不打乱前面的引用）。`pauseSpeechSession()` 会 `cancelGuards()` 撤掉超时守卫、又刻意不还原
-   音量；`resumeFromPause()` 在拿不到焦点时只 `postDelayed(this::resumeFromPause, 15_000L)`，
-   既无次数上限也无总时长上限。于是「对方长时间占着焦点」（长通话、持续导航）会让
-   `speechPhase` 一直停在 PAUSED、音量停在 boost 档位，直到焦点释放或 `endSpeechSessionNow()`。
-   队列那边的 60 秒过期守的是「念什么」，管不到「音量还抬着」。
-   待审：暂停态该不该单独挂一个与队列无关的音量租约；`resumeFromPause` 的重试该按次数、按时长
-   还是按焦点事件驱动；以及守护侧在「进程活着但音量已过期」时该不该介入（现在它只在
-   进程不在时才 `wake_app`）。
 
 ## 五、审查规则
 
@@ -177,3 +170,6 @@
   「被冻结」（只是停摆，`lastFingerprints` 仍在内存）；四.3 由「排除 `IMPORTANCE_MIN`」
   改为「对比四种候选信号各自的风险」；已定案第 12 条只定死 `pauseSpeechSession()` 本身，
   暂停期音量兜底与 `resumeFromPause()` 无上限重试另立第 8 条。
+- 2026-12-04 三轮（2.9.9）：第 8 条落地并从待审移除——先纠正一处误判（`cancelGuards()`
+  撤的是 TTS 守卫，暂停期音量本来就有 120 秒兜底，并非永久卡高位），再把窗口收紧到 45 秒、
+  给 `resumeFromPause()` 加上限，并入「已定案」第 13 条。

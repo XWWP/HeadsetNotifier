@@ -591,6 +591,8 @@ public class NotificationReaderService extends NotificationListenerService {
     private int lastRecordedTier = -1;
     private long lastPollLogMs;
     private long lastCallbackMs;
+    /** 暂停态连续拿不到焦点的次数。超过 {@link #MAX_RESUME_ATTEMPTS} 就放弃本次会话。 */
+    private int resumeFailStreak;
     private long lastBluetoothCheckMs;
     private volatile boolean lastBluetoothState;
     /** 音频设备回调已经给出过状态时置 true，之后不再定时查 binder。 */
@@ -1326,6 +1328,18 @@ public class NotificationReaderService extends NotificationListenerService {
 
     private static final long QUEUE_AGE_DEFER_MAX_MS = 60_000L;
 
+    /** 暂停后重试拿焦点的间隔。 */
+    private static final long RESUME_RETRY_MS = 15_000L;
+    /** 暂停态最多重试几次：8 × 15 秒 ≈ 2 分钟，再多就是在陪着一个不会回来的焦点耗着。 */
+    private static final int MAX_RESUME_ATTEMPTS = 8;
+    /**
+     * 暂停期间音量最多保持多久。
+     *
+     * 暂停刻意不还原音量（会话还要续播，还原会让声音掉一下再抬回去），但长通话里
+     * 一直把耳机音量抬着没有意义 —— 兜底守卫本来是 120 秒，暂停态收紧到 45 秒。
+     */
+    private static final long PAUSE_VOLUME_HOLD_MS = 45_000L;
+
     /**
      * 延迟 400ms 再还原：A2DP 管线有 200~300ms 延迟，部分引擎的 onDone 表示
      * 「合成结束」而不是「播放结束」，立刻还原会把最后半句压在低位里。
@@ -1924,6 +1938,7 @@ public class NotificationReaderService extends NotificationListenerService {
         speechPhase = SpeechPhase.IDLE;
         sessionActive = false;
         abandonAudioFocus();
+        resumeFailStreak = 0;
         if (delayRestore) {
             scheduleVolumeRestore();
         } else {
@@ -1947,6 +1962,13 @@ public class NotificationReaderService extends NotificationListenerService {
         sessionActive = false;
         speechPhase = SpeechPhase.PAUSED;
         abandonAudioFocus();
+        resumeFailStreak = 0;
+        // 暂停不还音量（续播要接得上），但把兜底窗口从 120 秒收紧到 45 秒：
+        // 长通话里耳机音量一直抬着，主人听着别人说话却不知道自己在多大音量上。
+        if (savedMusicVolume >= 0) {
+            mainHandler.removeCallbacks(volumeSafetyRestore);
+            mainHandler.postDelayed(volumeSafetyRestore, PAUSE_VOLUME_HOLD_MS);
+        }
     }
 
     private void resumeFromPause() {
@@ -1956,10 +1978,24 @@ public class NotificationReaderService extends NotificationListenerService {
         // 先试探焦点再续播：通话或导航独占焦点时无条件 drain 等于强行插嘴。
         // 试探成功后立刻放手，真正的会话由 speak() 里重新申请。
         if (!requestAudioFocus()) {
-            Log.i(TAG, "resume deferred: audio focus still held by others.");
-            mainHandler.postDelayed(this::resumeFromPause, 15_000L);
+            resumeFailStreak++;
+            if (resumeFailStreak >= MAX_RESUME_ATTEMPTS) {
+                // 焦点被长期占用（长通话、持续导航）：会话一直挂在 PAUSED 只会让待播队列
+                // 和音量陪着等，而队列本来就有 60 秒过期上限。这里直接收尾，与永久 LOSS
+                // 走同一条出口（撤焦点、还原音量、清积压）。
+                Log.w(TAG, "resume gave up after " + resumeFailStreak + " attempts.");
+                recordEvent("焦点被长期占用，放弃本次播报");
+                resumeFailStreak = 0;
+                pendingAnnouncements.clear();
+                endSpeechSessionNow();
+                return;
+            }
+            Log.i(TAG, "resume deferred (" + resumeFailStreak + "/" + MAX_RESUME_ATTEMPTS
+                    + "): audio focus still held by others.");
+            mainHandler.postDelayed(this::resumeFromPause, RESUME_RETRY_MS);
             return;
         }
+        resumeFailStreak = 0;
         abandonAudioFocus();
         speechPhase = SpeechPhase.IDLE;
         drainAnnouncementQueue();
