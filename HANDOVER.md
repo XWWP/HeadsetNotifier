@@ -136,6 +136,7 @@ git show origin/ci-status:ci-status.txt
 | `docs/archive/MEASUREMENT-INTERVAL.md` | 5 秒 vs 20 秒、亮屏 vs 息屏四组对照（40 分钟 / 1100+ 样本，全部 0 次冻结），含方法学更正与局限 |
 
 | `docs/AI-REVIEW-PROMPT.md` | 给外部 AI 的审查提示词（环境事实 / 已定案 / 重点审 + 审查规则），接手做评审时整段复制给对方 |
+| `docs/VERIFY-v3.4.1-ripple.md` | v3.4.1 ripple 统一真机验收（2026-12-05）：四类点击区浅/深两态蒙版四角内缩 33px 对称，附按住帧差分法与复跑命令 |
 | `docs/archive/` | 已处置的一次性报告与原始测量数据，清单见该目录 README |
 
 接手时如果要做功耗相关改动，**先读处置记录**，里面写清了哪些提案已经被否掉、为什么否，避免重复讨论。
