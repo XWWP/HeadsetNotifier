@@ -920,16 +920,20 @@ public class NotificationReaderService extends NotificationListenerService {
         if (!preferences.getBoolean(MainActivity.KEY_DND_ENABLED, false)) {
             return false;
         }
-        int start = preferences.getInt(MainActivity.KEY_DND_START, 23);
-        int end = preferences.getInt(MainActivity.KEY_DND_END, 7);
+        int start = preferences.getInt(MainActivity.KEY_DND_START, 23) * 60
+                + preferences.getInt(MainActivity.KEY_DND_START_MIN, 0);
+        int end = preferences.getInt(MainActivity.KEY_DND_END, 7) * 60
+                + preferences.getInt(MainActivity.KEY_DND_END_MIN, 0);
         if (start == end) {
             return false;
         }
-        int hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        int now = cal.get(java.util.Calendar.HOUR_OF_DAY) * 60
+                + cal.get(java.util.Calendar.MINUTE);
         if (start < end) {
-            return hour >= start && hour < end;
+            return now >= start && now < end;
         }
-        return hour >= start || hour < end;
+        return now >= start || now < end;
     }
 
     private void applySpeechRate() {
