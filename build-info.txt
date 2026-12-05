@@ -1,0 +1,6 @@
+commit=9de7a7d0a4d4cdbd967d71891217cce5e20c858e
+ref=main
+version_name=3.4.1
+version_code=53
+built_at=2026-12-05T05:16:51Z
+apk_sha256=065ecd2b1823bec313d107a0bec712f53a3b41b6dd785b6f2ea2f85065762d0d
