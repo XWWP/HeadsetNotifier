@@ -48,13 +48,24 @@ final class RootChannel {
      * 按绝对路径逐个试，找到第一个存在且可执行的。
      */
     private static final String[] SU_CANDIDATES = {
+            // Android 常规路径。KernelSU 的 su 由模块 overlay 落到 /system/bin/su，
+            // 所以这条在 KSU 机器上通常就是命中项（本机实测如此）。
             "/system/bin/su",
             "/system/xbin/su",
             "/system/sbin/su",
             "/sbin/su",
             "/su/bin/su",
-            "/data/adb/ksu/bin/su",
+            // Magisk 23+：Android 11 起根目录只读，su 落在 debug_ramdisk
+            "/debug_ramdisk/su",
             "/data/adb/magisk/su",
+            // KernelSU：部分发行版保留该路径；本机（KSU + SUSFS）不存在，留作兼容
+            "/data/adb/ksu/bin/su",
+            // APatch：apd 守护为主，ap 为早期命名
+            "/data/adb/apd/bin/su",
+            "/data/adb/ap/bin/su",
+            // 老 SuperSU 与少数厂商 ROM
+            "/data/local/xbin/su",
+            "/vendor/bin/su",
     };
 
     /** 探测到的 su 路径；null 表示还没找到。 */
