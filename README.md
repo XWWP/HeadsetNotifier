@@ -7,7 +7,10 @@
 - 只播报指定应用（白名单留空则全部播报）
 - 忽略常驻通知、分组摘要和本 App 自己的通知；同一内容短时间内重复更新不重复朗读
 - 验证码逐位展开，避免被连读成一串数字
-- 语速、播报音量可调；支持勿扰时段
+- 语速、播报音量可调；勿扰时段精确到分钟（如 23:30 → 07:15，可跨午夜）
+- 四栏悬浮底栏：状态 / 声音 / 规则 / 守护，内容滚动时底栏常驻，底部留白避免遮挡按钮
+- 深色模式三态：跟随系统 / 浅色 / 深色，卡片、弹窗与列表全量适配
+- 「规则」页的白名单直接内嵌在勿扰卡片下方：带搜索框、点按即勾选，列表只显示应用名不显示包名
 - 快捷磁贴一键开关
 - 无 root 也能用；root 环境下可装保活模块，防止被系统冻结后静默
 - 装了 Shizuku 会额外用它做监听重绑与 standby bucket 兜底（可选）
@@ -48,7 +51,8 @@ App 把媒体音量抬到多少，耳机都可能通过 AVRCP 同步回它自己
 
 需要 Android Studio（或 Gradle 8.10.2 + JDK 17 以上）、Android SDK Platform 35。
 
-仓库不含 `gradlew` 与 `gradle/wrapper`：用 Android Studio 打开可直接构建；命令行请自行指定 Gradle，例如 `gradle assembleDebug`。
+仓库自带 Gradle Wrapper（8.10.2）：Android Studio 打开即可构建，命令行用 `./gradlew assembleDebug`（Windows 用 `gradlew.bat`），首次运行会联网下载对应的 Gradle 发行版。
+`local.properties` 需自行创建，SDK 路径模板见 `local.properties.example`。
 
 ## 权限
 
@@ -61,6 +65,7 @@ App 把媒体音量抬到多少，耳机都可能通过 AVRCP 同步回它自己
 
 ## 版本与发布
 
-当前 app `2.9.3 (43)`，保活模块 `v1.14 (15)`，`minSdk 26` / `targetSdk 34` / `compileSdk 35`。
+当前 app 版本 **3.4.1 (53)**，`minSdk 26` / `targetSdk 34` / `compileSdk 35`；保活模块版本见 `keepalive/module.prop`。
+版本号与下载以 [Releases](https://github.com/XWWP/HeadsetNotifier/releases) 页面为准，不在此处维护。
 
 构建产物与校验值发布在 [Releases](https://github.com/XWWP/HeadsetNotifier/releases)：`app-debug.apk`、`apk.sha256`、`airannounce-thaw-*.zip`。

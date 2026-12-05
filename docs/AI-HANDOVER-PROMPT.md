@@ -18,7 +18,7 @@
 
 ## 动手前必读（仓库内）
 
-1. `HANDOVER.md` —— 环境、构建、推送、代码约定、实测清单
+1. `docs/HANDOVER.md` —— 环境、构建、推送、代码约定、实测清单
 2. `docs/POWER-REVIEW-RESPONSE.md` —— 功耗评审的处置记录，**里面已经否掉的提案不要重复提**
 3. 相关源码：`app/src/main/java/com/sakura/airannounce/`、`keepalive/service.sh`
 

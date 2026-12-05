@@ -14,3 +14,8 @@ local.properties
 *.bak
 *.orig
 *.rej
+# 签名与密钥（绝不入库）
+*.keystore
+*.jks
+*.p12
+keystore.properties
