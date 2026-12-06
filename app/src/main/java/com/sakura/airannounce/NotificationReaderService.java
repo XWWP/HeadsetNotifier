@@ -159,6 +159,21 @@ public class NotificationReaderService extends NotificationListenerService {
         return powerManager != null && !powerManager.isInteractive();
     }
 
+    private boolean shouldSkipWhileScreenActive() {
+        if (!getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE)
+                .getBoolean(MainActivity.KEY_SKIP_WHEN_SCREEN_ON, false)) {
+            return false;
+        }
+        android.os.PowerManager powerManager =
+                (android.os.PowerManager) getSystemService(POWER_SERVICE);
+        if (powerManager == null || !powerManager.isInteractive()) {
+            return false;
+        }
+        android.app.KeyguardManager keyguardManager =
+                (android.app.KeyguardManager) getSystemService(KEYGUARD_SERVICE);
+        return keyguardManager == null || !keyguardManager.isKeyguardLocked();
+    }
+
     /** 一行说明当前间隔的来历，给「为什么不播 / 为什么费电」这类问题用。 */
     private String describePollStrategy() {
         if (!isAdaptivePollEnabled()) {
@@ -1265,6 +1280,11 @@ public class NotificationReaderService extends NotificationListenerService {
         if (isInDoNotDisturbWindow()) {
             logSkip("dnd", packageName);
             recordSkip(packageName, "处于勿扰时段");
+            return false;
+        }
+        if (shouldSkipWhileScreenActive()) {
+            logSkip("screen-active", packageName);
+            recordSkip(packageName, "正在使用手机（亮屏未锁屏）");
             return false;
         }
 

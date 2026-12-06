@@ -86,6 +86,7 @@ public class MainActivity extends Activity {
     static final String KEY_DND_END = "dnd_end_hour";
     static final String KEY_DND_START_MIN = "dnd_start_minute";
     static final String KEY_DND_END_MIN = "dnd_end_minute";
+    static final String KEY_SKIP_WHEN_SCREEN_ON = "skip_when_screen_on";
     static final String KEY_POLL_INTERVAL = "poll_interval_ms";
     /** 智能省电轮询：按「连续零补获」次数自适应退避；关掉则严格照上面的固定档位。 */
     static final String KEY_ADAPTIVE_POLL = "adaptive_poll";
@@ -1809,6 +1810,49 @@ public class MainActivity extends Activity {
         dndDesc.setPadding(0, dp(8), 0, 0);
         dndCard.addView(dndDesc, matchWrap());
         header.addView(dndCard, matchWrap());
+
+        LinearLayout screenSkipCard = createCard(cCard(), dp(20));
+        boolean screenSkipOn = preferences.getBoolean(KEY_SKIP_WHEN_SCREEN_ON, false);
+
+        LinearLayout screenSkipHead = new LinearLayout(this);
+        screenSkipHead.setOrientation(LinearLayout.HORIZONTAL);
+        screenSkipHead.setGravity(Gravity.CENTER_VERTICAL);
+        screenSkipHead.setMinimumHeight(dp(48));
+
+        LinearLayout screenSkipTextCol = new LinearLayout(this);
+        screenSkipTextCol.setOrientation(LinearLayout.VERTICAL);
+        TextView screenSkipTitle = new TextView(this);
+        screenSkipTitle.setText("使用手机时不播报");
+        screenSkipTitle.setTextSize(15);
+        screenSkipTitle.setTextColor(cInk());
+        screenSkipTitle.setTypeface(null, Typeface.BOLD);
+        screenSkipTextCol.addView(screenSkipTitle);
+        TextView screenSkipSub = new TextView(this);
+        screenSkipSub.setText("解锁亮屏时暂停，息屏或锁屏来通知仍正常播报");
+        screenSkipSub.setTextSize(12);
+        screenSkipSub.setTextColor(cInk3());
+        screenSkipSub.setPadding(0, dp(2), 0, 0);
+        screenSkipTextCol.addView(screenSkipSub);
+        screenSkipHead.addView(screenSkipTextCol, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TactileSwitch screenSkipSwitch = new TactileSwitch(this, screenSkipOn);
+        screenSkipSwitch.setOnCheckedChangeListener(checked -> {
+            preferences.edit().putBoolean(KEY_SKIP_WHEN_SCREEN_ON, checked).apply();
+            Toast.makeText(this, checked ? "已开启：使用手机时不播报" : "已关闭：亮屏也照常播报",
+                    Toast.LENGTH_SHORT).show();
+        });
+        screenSkipHead.addView(screenSkipSwitch);
+        screenSkipHead.setClickable(true);
+        applyRipple(screenSkipHead, dp(12));
+        screenSkipHead.setOnClickListener(v -> {
+            haptic(v);
+            screenSkipSwitch.setChecked(!screenSkipSwitch.isChecked(), true, true);
+        });
+        screenSkipCard.addView(screenSkipHead, matchWrap());
+        LinearLayout.LayoutParams screenSkipCardLp = matchWrap();
+        screenSkipCardLp.topMargin = dp(12);
+        header.addView(screenSkipCard, screenSkipCardLp);
 
         // 白名单卡片上沿（与列表行和底栏无缝拼成完整 22dp 无边框圆角卡片）
         LinearLayout wlHeaderBox = new LinearLayout(this);
