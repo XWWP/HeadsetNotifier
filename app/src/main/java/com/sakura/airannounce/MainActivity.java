@@ -87,6 +87,10 @@ public class MainActivity extends Activity {
     static final String KEY_DND_START_MIN = "dnd_start_minute";
     static final String KEY_DND_END_MIN = "dnd_end_minute";
     static final String KEY_SKIP_WHEN_SCREEN_ON = "skip_when_screen_on";
+    static final String KEY_STOP_ON_UNLOCK = "stop_on_unlock";
+    static final String KEY_MAX_BODY_LENGTH = "max_body_length";
+    static final String KEY_SUMMARIZE_LONG_BODY = "summarize_long_body";
+    static final int DEFAULT_MAX_BODY_LENGTH = 80;
     static final String KEY_POLL_INTERVAL = "poll_interval_ms";
     /** 智能省电轮询：按「连续零补获」次数自适应退避；关掉则严格照上面的固定档位。 */
     static final String KEY_ADAPTIVE_POLL = "adaptive_poll";
@@ -1579,12 +1583,24 @@ public class MainActivity extends Activity {
                 value -> preferences.edit().putInt(KEY_VOLUME_PERCENT, value).apply(),
                 null);
 
+        addSliderHeader(voiceCard, "正文长度阈值", dp(12));
+        int[] bodyLenSteps = buildRangeSteps(20, 200, 10);
+        int savedBodyLen = Math.max(20, Math.min(200,
+                preferences.getInt(KEY_MAX_BODY_LENGTH, DEFAULT_MAX_BODY_LENGTH)));
+        addCapsuleSliderRow(voiceCard, bodyLenSteps,
+                savedBodyLen,
+                10,
+                value -> value + "字",
+                value -> preferences.edit().putInt(KEY_MAX_BODY_LENGTH, value).apply(),
+                null);
+
         View spacer = new View(this);
         voiceCard.addView(spacer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(6)));
 
         addSwitchRow(voiceCard, "播报时自动提升音量", KEY_BOOST_VOLUME, true, true, null);
         addSwitchRow(voiceCard, "播报前提示音", KEY_BEEP, true, true, null);
+        addSwitchRow(voiceCard, "超长正文只报概览（超过阈值不念全文）", KEY_SUMMARIZE_LONG_BODY, false, true, null);
         voiceCard.addView(createFullDivider());
 
         LinearLayout ttsRow = new LinearLayout(this);
@@ -1853,6 +1869,49 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams screenSkipCardLp = matchWrap();
         screenSkipCardLp.topMargin = dp(12);
         header.addView(screenSkipCard, screenSkipCardLp);
+
+        LinearLayout stopUnlockCard = createCard(cCard(), dp(20));
+        boolean stopUnlockOn = preferences.getBoolean(KEY_STOP_ON_UNLOCK, false);
+
+        LinearLayout stopUnlockHead = new LinearLayout(this);
+        stopUnlockHead.setOrientation(LinearLayout.HORIZONTAL);
+        stopUnlockHead.setGravity(Gravity.CENTER_VERTICAL);
+        stopUnlockHead.setMinimumHeight(dp(48));
+
+        LinearLayout stopUnlockTextCol = new LinearLayout(this);
+        stopUnlockTextCol.setOrientation(LinearLayout.VERTICAL);
+        TextView stopUnlockTitle = new TextView(this);
+        stopUnlockTitle.setText("解锁时立即停止播报");
+        stopUnlockTitle.setTextSize(15);
+        stopUnlockTitle.setTextColor(cInk());
+        stopUnlockTitle.setTypeface(null, Typeface.BOLD);
+        stopUnlockTextCol.addView(stopUnlockTitle);
+        TextView stopUnlockSub = new TextView(this);
+        stopUnlockSub.setText("播报途中解锁手机立即静音，独立开关不依赖上方设置");
+        stopUnlockSub.setTextSize(12);
+        stopUnlockSub.setTextColor(cInk3());
+        stopUnlockSub.setPadding(0, dp(2), 0, 0);
+        stopUnlockTextCol.addView(stopUnlockSub);
+        stopUnlockHead.addView(stopUnlockTextCol, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TactileSwitch stopUnlockSwitch = new TactileSwitch(this, stopUnlockOn);
+        stopUnlockSwitch.setOnCheckedChangeListener(checked -> {
+            preferences.edit().putBoolean(KEY_STOP_ON_UNLOCK, checked).apply();
+            Toast.makeText(this, checked ? "已开启：解锁时立即停止播报" : "已关闭：解锁不打断当前播报",
+                    Toast.LENGTH_SHORT).show();
+        });
+        stopUnlockHead.addView(stopUnlockSwitch);
+        stopUnlockHead.setClickable(true);
+        applyRipple(stopUnlockHead, dp(12));
+        stopUnlockHead.setOnClickListener(v -> {
+            haptic(v);
+            stopUnlockSwitch.setChecked(!stopUnlockSwitch.isChecked(), true, true);
+        });
+        stopUnlockCard.addView(stopUnlockHead, matchWrap());
+        LinearLayout.LayoutParams stopUnlockCardLp = matchWrap();
+        stopUnlockCardLp.topMargin = dp(12);
+        header.addView(stopUnlockCard, stopUnlockCardLp);
 
         // 白名单卡片上沿（与列表行和底栏无缝拼成完整 22dp 无边框圆角卡片）
         LinearLayout wlHeaderBox = new LinearLayout(this);

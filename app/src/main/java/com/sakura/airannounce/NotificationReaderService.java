@@ -807,6 +807,7 @@ public class NotificationReaderService extends NotificationListenerService {
         if (audioManager != null) {
             audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler);
         }
+        registerUnlockReceiver();
         // TTS 不再无条件初始化：只在检测到耳机连接时才绑定引擎，避免空跑占资源。
         ensureKeepAliveIfNeeded();
         // 轮询放在这里而不是前台服务里：NotificationListenerService 由系统 bindService 绑定，
@@ -1766,6 +1767,7 @@ public class NotificationReaderService extends NotificationListenerService {
         if (audioManager != null) {
             audioManager.unregisterAudioDeviceCallback(audioDeviceCallback);
         }
+        unregisterUnlockReceiver();
         if (textToSpeech != null) {
             textToSpeech.stop();
             textToSpeech.shutdown();
@@ -1778,6 +1780,74 @@ public class NotificationReaderService extends NotificationListenerService {
             toneGenerator = null;
         }
         super.onDestroy();
+    }
+
+    private boolean unlockReceiverRegistered;
+    private final android.content.BroadcastReceiver unlockReceiver =
+            new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, android.content.Intent intent) {
+                    if (intent == null
+                            || !android.content.Intent.ACTION_USER_PRESENT.equals(intent.getAction())) {
+                        return;
+                    }
+                    if (!getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE)
+                            .getBoolean(MainActivity.KEY_STOP_ON_UNLOCK, false)) {
+                        return;
+                    }
+                    mainHandler.post(() -> {
+                        if (destroyed) {
+                            return;
+                        }
+                        boolean hasPending;
+                        synchronized (queueLock) {
+                            hasPending = !pendingAnnouncements.isEmpty();
+                        }
+                        if (!hasPending && !sessionActive
+                                && speechPhase == SpeechPhase.IDLE
+                                && savedMusicVolume < 0) {
+                            return;
+                        }
+                        endSpeechSessionNow();
+                        mainHandler.removeCallbacks(resumeFromPauseTask);
+                        synchronized (queueLock) {
+                            pendingAnnouncements.clear();
+                        }
+                        if (textToSpeech != null) {
+                            textToSpeech.stop();
+                        }
+                        recordEvent("屏幕已解锁，已立即停止播报");
+                    });
+                }
+            };
+
+    private void registerUnlockReceiver() {
+        if (unlockReceiverRegistered) {
+            return;
+        }
+        android.content.IntentFilter filter =
+                new android.content.IntentFilter(android.content.Intent.ACTION_USER_PRESENT);
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(unlockReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(unlockReceiver, filter);
+            }
+            unlockReceiverRegistered = true;
+        } catch (RuntimeException exception) {
+            Log.w(TAG, "registerUnlockReceiver failed", exception);
+        }
+    }
+
+    private void unregisterUnlockReceiver() {
+        if (!unlockReceiverRegistered) {
+            return;
+        }
+        unlockReceiverRegistered = false;
+        try {
+            unregisterReceiver(unlockReceiver);
+        } catch (IllegalArgumentException ignored) {
+        }
     }
 
     private void initializeTextToSpeech() {
@@ -1869,6 +1939,15 @@ public class NotificationReaderService extends NotificationListenerService {
         String appName = resolveAppLabel(statusBarNotification.getPackageName());
         SharedPreferences preferences =
                 getSharedPreferences(MainActivity.PREFERENCES_NAME, MODE_PRIVATE);
+        int maxBodyLength = preferences.getInt(
+                MainActivity.KEY_MAX_BODY_LENGTH, MainActivity.DEFAULT_MAX_BODY_LENGTH);
+        if (maxBodyLength < 20) {
+            maxBodyLength = 20;
+        } else if (maxBodyLength > 200) {
+            maxBodyLength = 200;
+        }
+        boolean summarizeLongBody = preferences.getBoolean(
+                MainActivity.KEY_SUMMARIZE_LONG_BODY, false);
         String composed = TextFormatter.compose(
                 appName,
                 TextFormatter.cleanText(title),
@@ -1876,7 +1955,8 @@ public class NotificationReaderService extends NotificationListenerService {
                 preferences.getBoolean(MainActivity.KEY_READ_APP_NAME, true),
                 preferences.getBoolean(MainActivity.KEY_READ_TITLE, true),
                 preferences.getBoolean(MainActivity.KEY_READ_BODY, true),
-                MAX_BODY_LENGTH);
+                maxBodyLength,
+                summarizeLongBody);
         return composed.isEmpty() ? null : composed;
     }
 

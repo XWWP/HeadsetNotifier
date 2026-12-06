@@ -147,6 +147,13 @@ final class TextFormatter {
     static String compose(String appName, String title, String body,
             boolean includeAppName, boolean includeTitle, boolean includeBody,
             int maxBodyLength) {
+        return compose(appName, title, body, includeAppName, includeTitle,
+                includeBody, maxBodyLength, false);
+    }
+
+    static String compose(String appName, String title, String body,
+            boolean includeAppName, boolean includeTitle, boolean includeBody,
+            int maxBodyLength, boolean summarizeLongBody) {
         StringBuilder builder = new StringBuilder();
         if (includeAppName && appName != null && !appName.isEmpty()) {
             builder.append(appName);
@@ -157,13 +164,21 @@ final class TextFormatter {
             }
             builder.append(title);
         }
-        if (includeBody && body != null && !body.isEmpty() && !body.equals(title)) {
-            String cleaned = truncateAtSentence(cleanText(body), maxBodyLength);
-            if (!cleaned.isEmpty()) {
-                if (builder.length() > 0) {
-                    builder.append("。");
+        if (includeBody && body != null && !body.isEmpty()) {
+            String cleanedRaw = cleanText(body);
+            if (!cleanedRaw.isEmpty() && !cleanedRaw.equals(title)) {
+                String finalBody;
+                if (summarizeLongBody && cleanedRaw.length() > maxBodyLength) {
+                    finalBody = "发来一条长消息";
+                } else {
+                    finalBody = truncateAtSentence(cleanedRaw, maxBodyLength);
                 }
-                builder.append(cleaned);
+                if (!finalBody.isEmpty()) {
+                    if (builder.length() > 0) {
+                        builder.append("。");
+                    }
+                    builder.append(finalBody);
+                }
             }
         }
         String result = expandVerificationCodes(builder.toString());
