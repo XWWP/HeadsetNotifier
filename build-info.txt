@@ -1,0 +1,6 @@
+commit=12b67b34c302c8e8eccd6cbc8dd65ad00509bbce
+ref=v3.5.2
+version_name=3.5.2
+version_code=56
+built_at=2026-12-06T09:02:37Z
+apk_sha256=cd5abd2b0e219c822e172a3fddb2da633bc6e9e0fcfc669aebfbc3ec29d990d7
