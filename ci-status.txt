@@ -1,0 +1,8 @@
+status=success
+sha=f895374e086ecad142a20b3f453096778fac88e0
+ref=main
+run=https://github.com/XWWP/HeadsetNotifier/actions/runs/47881766573
+built_at=2026-12-07T17:42:17Z
+apk_sha256=95728b7ca9ddf7a5523e96b4a6c2d87c9ca1645bb5d0c43486d2fb9c91f0cb01
+keystore_source=secret:XWWP
+signer_sha256=0e3413715d6e16863cb83ba51333532f140914cf7ebc90c7496251f6cc1c0047
