@@ -144,6 +144,7 @@ public class MainActivity extends Activity {
     private final Runnable permissionAuditRunnable = this::runPermissionAudit;
 
     private int currentTab = TAB_STATUS;
+    private boolean animateNextTabTransition;
     private boolean permExpanded;
     private boolean advancedExpanded;
     private String whitelistQuery = "";
@@ -454,9 +455,11 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(cBg());
         root.setFitsSystemWindows(true);
 
+        final View pageView;
         if (currentTab == TAB_RULES) {
             mainScrollView = null;
             ListView rulesList = buildRulesListView();
+            pageView = rulesList;
             root.addView(rulesList, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT));
@@ -479,6 +482,7 @@ public class MainActivity extends Activity {
 
             ScrollView scrollView = new ScrollView(this);
             mainScrollView = scrollView;
+            pageView = scrollView;
             scrollView.addView(content);
             scrollView.setFillViewport(true);
             scrollView.setVerticalScrollBarEnabled(false);
@@ -501,6 +505,19 @@ public class MainActivity extends Activity {
         root.addView(dock, dockLp);
 
         setContentView(root);
+        if (animateNextTabTransition) {
+            animateNextTabTransition = false;
+            if (pageView != null && ValueAnimator.areAnimatorsEnabled()) {
+                pageView.setAlpha(0f);
+                pageView.setTranslationY(dp(6));
+                pageView.animate()
+                        .alpha(1f)
+                        .translationY(0f)
+                        .setDuration(140L)
+                        .setInterpolator(new DecelerateInterpolator(1.5f))
+                        .start();
+            }
+        }
         applySystemBarColors();
         updateStatus();
         setTestSpeakingUi(isTestSpeaking);
@@ -574,6 +591,7 @@ public class MainActivity extends Activity {
                 haptic(v);
                 if (currentTab != idx) {
                     currentTab = idx;
+                    animateNextTabTransition = true;
                     if (mainScrollView != null) {
                         mainScrollView.scrollTo(0, 0);
                     }
@@ -1191,13 +1209,13 @@ public class MainActivity extends Activity {
         testBtn.setMinimumHeight(dp(52));
         testBtn.setStateListAnimator(null);
         testBtn.setOnClickListener(v -> {
-            haptic(v);
             boolean bt = hasBluetoothAudioOutput(this);
             Toast.makeText(this, bt
                     ? "正在通过 " + getConnectedBluetoothDeviceName(this) + " 播报测试语音…"
                     : "未连接蓝牙耳机，已通过外放试听…", Toast.LENGTH_SHORT).show();
             speakTestMessage();
         });
+        attachPressScale(testBtn);
         testVoiceBtn = testBtn;
 
         LinearLayout.LayoutParams testLp = new LinearLayout.LayoutParams(
@@ -2715,7 +2733,9 @@ public class MainActivity extends Activity {
         guardPollSummaryView = new TextView(this);
         statusCard.addView(createKvValueRow("轮询间隔", guardPollSummaryView, formatPollSummary()));
 
-        Button diagBtn = createSecondaryButton("运行故障诊断", this::runDiagnostics);
+        Button diagBtn = createSecondaryButton("运行故障诊断", null);
+        diagBtn.setOnClickListener(v -> runDiagnostics());
+        attachPressScale(diagBtn);
         LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
         diagLp.topMargin = dp(10);
@@ -3285,6 +3305,37 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void attachPressScale(View view) {
+        if (view == null) {
+            return;
+        }
+        view.setOnTouchListener((v, event) -> {
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                return false;
+            }
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                v.animate().cancel();
+                v.animate()
+                        .scaleX(0.98f)
+                        .scaleY(0.98f)
+                        .setDuration(80L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else if (action == MotionEvent.ACTION_UP
+                    || action == MotionEvent.ACTION_CANCEL) {
+                v.animate().cancel();
+                v.animate()
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(110L)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            }
+            return false;
+        });
+    }
+
     private int blendColors(int from, int to, float ratio) {
         float r = Math.max(0f, Math.min(1f, ratio));
         float inv = 1f - r;
@@ -3402,6 +3453,9 @@ public class MainActivity extends Activity {
         button.setMinimumHeight(dp(44));
         button.setPadding(0, 0, 0, 0);
         button.setStateListAnimator(null);
+        if (filled) {
+            attachPressScale(button);
+        }
         return button;
     }
 
